@@ -1,0 +1,132 @@
+from typing import List
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.api.deps import extract_provider_keys, get_circuits, get_providers
+from backend.app.core.config import get_settings
+from backend.app.core.security import require_api_key
+from backend.app.db.session import get_db
+from backend.app.models.registry import ModelSpec, model_registry
+from backend.app.providers.local import LocalProvider, discover_local_models
+from backend.app.schemas.model import (
+    CustomModelCreateRequest,
+    LocalDiscoverRequest,
+    LocalDiscoverResponse,
+    ModelInfo,
+    ProviderStatusItem,
+)
+from backend.app.services.model_service import CustomModelService
+
+router = APIRouter()
+
+
+def _spec_to_info(m: ModelSpec, request: Request) -> ModelInfo:
+    circuits = get_circuits(request)
+    return ModelInfo(
+        id=m.id,
+        provider=m.provider,
+        provider_model_id=m.provider_model_id,
+        display_name=m.display_name,
+        status=m.status,
+        tier=m.tier,
+        description=m.description,
+        max_tokens=m.max_tokens,
+        cost_per_1k_tokens=m.cost_per_1k_tokens,
+        avg_latency_ms=m.avg_latency_ms,
+        supports_code=m.supports_code,
+        supports_reasoning=m.supports_reasoning,
+        circuit_state=circuits.get(m.id).snapshot().state,
+        is_custom=m.is_custom,
+        is_local_discovered=m.is_local_discovered,
+    )
+
+
+@router.get("", response_model=List[ModelInfo])
+async def list_models(
+    request: Request,
+    _: str | None = Depends(require_api_key),
+) -> List[ModelInfo]:
+    """List all built-in, custom, and discovered local models."""
+    return [_spec_to_info(m, request) for m in model_registry.list_models()]
+
+
+@router.get("/providers", response_model=List[ProviderStatusItem])
+async def list_providers_status(
+    request: Request,
+    _: str | None = Depends(require_api_key),
+) -> List[ProviderStatusItem]:
+    """Report configuration and active status for all 5 providers."""
+    settings = get_settings()
+    providers = get_providers(request)
+    byok = extract_provider_keys(request)
+    models = model_registry.list_models()
+
+    hints = {
+        "google": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "groq": "https://api.groq.com/openai/v1",
+        "openrouter": "https://openrouter.ai/api/v1",
+        "huggingface": "https://router.huggingface.co/v1",
+        "local": settings.LOCAL_LLM_BASE_URL or settings.OLLAMA_BASE_URL,
+    }
+    items: List[ProviderStatusItem] = []
+    for name in ("google", "groq", "openrouter", "huggingface", "local"):
+        provider_obj = providers.get(name)
+        server_ok = bool(provider_obj and provider_obj.is_live)
+        active = server_ok or bool(byok.get(name))
+        count = sum(1 for m in models if m.provider == name)
+        items.append(
+            ProviderStatusItem(
+                provider=name,
+                configured_on_server=server_ok,
+                active=active,
+                model_count=count,
+                endpoint_hint=hints[name],
+            )
+        )
+    return items
+
+
+@router.post("/local/discover", response_model=LocalDiscoverResponse)
+async def discover_local(
+    payload: LocalDiscoverRequest,
+    request: Request,
+    _: str | None = Depends(require_api_key),
+) -> LocalDiscoverResponse:
+    """Probe local Ollama / LM Studio / llama.cpp endpoints and register downloaded models."""
+    providers = get_providers(request)
+    local_provider = providers.get("local")
+    if not isinstance(local_provider, LocalProvider):
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Local provider unavailable.")
+
+    try:
+        specs = await discover_local_models(local_provider, custom_url=payload.local_base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return LocalDiscoverResponse(
+        discovered_count=len(specs),
+        models=[_spec_to_info(m, request) for m in specs],
+    )
+
+
+@router.post("/custom", response_model=ModelInfo, status_code=status.HTTP_201_CREATED)
+async def create_custom_model(
+    payload: CustomModelCreateRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    _: str | None = Depends(require_api_key),
+) -> ModelInfo:
+    """Register a custom model for Google, Groq, OpenRouter, Hugging Face, or Local."""
+    spec = await CustomModelService(db).register_custom_model(payload)
+    return _spec_to_info(spec, request)
+
+
+@router.delete("/custom/{model_id:path}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_custom_model(
+    model_id: str,
+    db: AsyncSession = Depends(get_db),
+    _: str | None = Depends(require_api_key),
+) -> None:
+    """Delete a user-registered custom model."""
+    await CustomModelService(db).delete_custom_model(model_id)

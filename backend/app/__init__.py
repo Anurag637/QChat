@@ -1,0 +1,1 @@
+"""QChat FastAPI application package."""

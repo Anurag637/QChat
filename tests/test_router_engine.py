@@ -1,0 +1,95 @@
+import pytest
+
+from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry
+from backend.app.routing.engine import SmartRouter
+
+
+def test_fast_qa_routes_to_fast_tier():
+    router = SmartRouter()
+    plan = router.analyze_prompt("What is 2 + 2?")
+    assert plan.intent == "fast_qa"
+    assert plan.complexity == "low"
+    assert plan.selected_model.id == "groq/llama-3.1-8b-instant"
+    assert len(plan.alternative_candidates) == 3
+    assert plan.selected_model.id not in plan.alternative_candidates
+
+
+def test_code_prompt_routes_to_code_capable_model():
+    router = SmartRouter()
+    plan = router.analyze_prompt("Write a Python function to parse nested JSON safely.")
+    assert plan.intent == "code"
+    assert plan.complexity == "medium"
+    assert plan.selected_model.supports_code is True
+
+
+def test_high_complexity_reasoning_prompt():
+    router = SmartRouter()
+    long_prompt = (
+        "Analyze and compare microservices vs modular monolith architecture trade-offs "
+        "for a multi-region system handling high write throughput. " * 12
+    )
+    plan = router.analyze_prompt(long_prompt)
+    assert plan.intent == "reasoning"
+    assert plan.complexity == "high"
+    assert plan.selected_model.tier in {"capable", "premium"}
+
+
+def test_preferred_model_override_and_open_circuit_guard():
+    circuits = CircuitBreakerRegistry(failure_threshold=1)
+    router = SmartRouter(circuits=circuits)
+
+    plan = router.analyze_prompt(
+        "Hello world",
+        preferred_model="mistralai/Mistral-7B-Instruct-v0.2",
+    )
+    assert plan.selected_model.id == "mistralai/Mistral-7B-Instruct-v0.2"
+    assert plan.strategy_used.startswith("manual_override")
+
+    circuits.get("mistralai/Mistral-7B-Instruct-v0.2").record_failure()
+    with pytest.raises(ConnectionAbortedError):
+        router.analyze_prompt(
+            "Hello world",
+            preferred_model="mistralai/Mistral-7B-Instruct-v0.2",
+        )
+
+
+def test_unknown_preferred_model_raises():
+    router = SmartRouter()
+    with pytest.raises(KeyError):
+        router.analyze_prompt("Hello", preferred_model="nonexistent/model")
+
+
+def test_live_provider_preference():
+    router = SmartRouter()
+    plan = router.analyze_prompt(
+        "Write a SQL query to aggregate daily active users",
+        live_providers={"huggingface"},
+    )
+    assert plan.selected_model.provider == "huggingface"
+
+
+def test_routing_policies_and_circuit_skip():
+    circuits = CircuitBreakerRegistry(failure_threshold=1)
+    router = SmartRouter(circuits=circuits)
+
+    cost_plan = router.analyze_prompt(
+        "Analyze system design",
+        routing_policy="cost_saver",
+        max_cost_usd=0.0001,
+    )
+    assert cost_plan.routing_policy == "cost_saver"
+    assert cost_plan.selected_model.cost_per_1k_tokens <= 0.00011
+
+    quality_plan = router.analyze_prompt(
+        "Analyze and compare distributed consensus algorithms in detail",
+        routing_policy="quality_max",
+    )
+    first_choice = quality_plan.selected_model.id
+
+    # Trip circuit breaker on first choice and verify auto-route skips it
+    circuits.get(first_choice).record_failure()
+    rerouted = router.analyze_prompt(
+        "Analyze and compare distributed consensus algorithms in detail",
+        routing_policy="quality_max",
+    )
+    assert rerouted.selected_model.id != first_choice

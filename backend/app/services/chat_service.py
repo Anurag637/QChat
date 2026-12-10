@@ -1,0 +1,503 @@
+import json
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import AsyncIterator, Dict, List, Optional
+
+from fastapi import HTTPException, status
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.core.budget import enforce_daily_budget
+from backend.app.core.config import get_settings
+from backend.app.core.guardrails import evaluate_guardrails
+from backend.app.core.logging import generate_request_id, request_id_var
+from backend.app.db.models import ChatMessage, ChatSession, InferenceLog
+from backend.app.db.session import get_session_factory
+from backend.app.models.registry import ModelSpec, model_registry
+from backend.app.providers.base import ProviderResult
+from backend.app.providers.openai_compat import OpenAICompatibleProvider
+from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry
+from backend.app.routing.engine import SmartRouter
+from backend.app.schemas.chat import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatMessagePayload,
+    ChatMessageRecord,
+    ChatSessionCreateRequest,
+    ChatSessionDetail,
+    ChatSessionSummary,
+)
+
+
+class ChatService:
+    """Handles persistent multi-turn sessions, guardrails, 5-provider completions, and SSE streaming."""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        providers: Dict[str, OpenAICompatibleProvider],
+        circuits: Optional[CircuitBreakerRegistry] = None,
+        provider_keys: Optional[Dict[str, str]] = None,
+    ):
+        self.db = db
+        self.providers = providers
+        self.circuits = circuits or CircuitBreakerRegistry()
+        self.provider_keys = provider_keys or {}
+        self.router = SmartRouter(registry=model_registry, circuits=self.circuits)
+
+    def _live_providers(self) -> set[str]:
+        return {
+            name
+            for name, provider in self.providers.items()
+            if provider.is_live or bool(self.provider_keys.get(name))
+        }
+
+    # ---------------------------------------------------------
+    # Session Management
+    # ---------------------------------------------------------
+
+    async def create_session(self, payload: ChatSessionCreateRequest) -> ChatSessionDetail:
+        if payload.preferred_model and not model_registry.get(payload.preferred_model):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Model '{payload.preferred_model}' is not registered.",
+            )
+
+        now = datetime.now(timezone.utc)
+        session_obj = ChatSession(
+            id=uuid.uuid4().hex[:16],
+            title=payload.title.strip(),
+            system_prompt=payload.system_prompt.strip(),
+            preferred_model=payload.preferred_model,
+            routing_policy=payload.routing_policy,
+            created_at=now,
+            updated_at=now,
+        )
+        self.db.add(session_obj)
+        await self.db.commit()
+        await self.db.refresh(session_obj)
+        return self._to_session_detail(session_obj, [])
+
+    async def list_sessions(self) -> List[ChatSessionSummary]:
+        stmt = (
+            select(
+                ChatSession,
+                func.count(ChatMessage.id).label("msg_count"),
+            )
+            .outerjoin(ChatMessage, ChatMessage.session_id == ChatSession.id)
+            .group_by(ChatSession.id)
+            .order_by(ChatSession.updated_at.desc())
+            .limit(30)
+        )
+        rows = (await self.db.execute(stmt)).all()
+        return [
+            ChatSessionSummary(
+                id=sess.id,
+                title=sess.title,
+                routing_policy=sess.routing_policy,
+                preferred_model=sess.preferred_model,
+                message_count=int(msg_count or 0),
+                updated_at=sess.updated_at.isoformat(),
+            )
+            for sess, msg_count in rows
+        ]
+
+    async def get_session(self, session_id: str) -> ChatSessionDetail:
+        sess = await self.db.get(ChatSession, session_id)
+        if sess is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
+        msgs_stmt = select(ChatMessage).where(ChatMessage.session_id == session_id).order_by(ChatMessage.id.asc())
+        msgs = (await self.db.execute(msgs_stmt)).scalars().all()
+        return self._to_session_detail(sess, msgs)
+
+    async def delete_session(self, session_id: str) -> None:
+        sess = await self.db.get(ChatSession, session_id)
+        if sess is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
+        await self.db.delete(sess)
+        await self.db.commit()
+
+    # ---------------------------------------------------------
+    # Chat Completions
+    # ---------------------------------------------------------
+
+    async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        plan, msg_dicts, user_prompt_text, guardrail_flags = await self._prepare_execution(request)
+        primary = plan.selected_model
+        candidates = [primary] if request.preferred_model else plan.ranked_candidates[:3]
+
+        start = time.perf_counter()
+        executed = primary
+        result: Optional[ProviderResult] = None
+        fallback_triggered = False
+        fallback_from: Optional[str] = None
+
+        for idx, candidate in enumerate(candidates):
+            provider = self.providers.get(candidate.provider)
+            breaker = self.circuits.get(candidate.id)
+            if provider is None or not breaker.allow_request():
+                continue
+
+            res = await provider.complete(
+                model_id=candidate.provider_model_id,
+                messages=msg_dicts,
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+                api_key_override=self.provider_keys.get(candidate.provider),
+                base_url_override=candidate.base_url,
+            )
+            if res.status == "success":
+                breaker.record_success()
+                executed = candidate
+                result = res
+                fallback_triggered = idx > 0
+                fallback_from = primary.id if fallback_triggered else None
+                break
+            breaker.record_failure()
+            result = res
+
+        if result is None or result.status != "success":
+            err_msg = result.error if result else "No healthy provider available"
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=err_msg)
+
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        tps = round(result.completion_tokens / (latency_ms / 1000.0), 2) if latency_ms > 0 and result.completion_tokens else 0.0
+        cost = (
+            0.0
+            if result.is_mock
+            else round(((result.prompt_tokens + result.completion_tokens) / 1000.0) * executed.cost_per_1k_tokens, 6)
+        )
+        req_id = request_id_var.get()
+        if not req_id or req_id == "-":
+            req_id = generate_request_id()
+
+        strategy_display = plan.strategy_used
+        if fallback_triggered and fallback_from:
+            strategy_display += f" [FALLBACK from {fallback_from}]"
+
+        await self._persist_turn(
+            session_id=request.session_id,
+            user_prompt=user_prompt_text,
+            assistant_text=result.text,
+            request_id=req_id,
+            model=executed,
+            strategy_used=strategy_display,
+            routing_policy=plan.routing_policy,
+            intent=plan.intent,
+            complexity=plan.complexity,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            latency_ms=latency_ms,
+            tokens_per_second=tps,
+            cost_estimate=cost,
+            guardrail_flags=guardrail_flags,
+            fallback_triggered=fallback_triggered,
+            fallback_from=fallback_from,
+        )
+
+        return ChatCompletionResponse(
+            request_id=req_id,
+            session_id=request.session_id,
+            selected_model=executed.id,
+            provider=executed.provider,
+            strategy_used=strategy_display,
+            intent=plan.intent,
+            complexity=plan.complexity,
+            message=ChatMessagePayload(role="assistant", content=result.text),
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            latency_ms=latency_ms,
+            estimated_cost=cost,
+            fallback_triggered=fallback_triggered,
+            fallback_from=fallback_from,
+            is_mock=result.is_mock,
+        )
+
+    async def stream(self, request: ChatCompletionRequest, openai_format: bool = False) -> AsyncIterator[str]:
+        plan, msg_dicts, user_prompt_text, guardrail_flags = await self._prepare_execution(request)
+        selected = plan.selected_model
+        provider = self.providers.get(selected.provider)
+        if provider is None:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Provider '{selected.provider}' unavailable.",
+            )
+
+        req_id = request_id_var.get()
+        if not req_id or req_id == "-":
+            req_id = generate_request_id()
+
+        if not openai_format:
+            yield self._sse(
+                "meta",
+                {
+                    "request_id": req_id,
+                    "selected_model": selected.id,
+                    "provider": selected.provider,
+                    "strategy_used": plan.strategy_used,
+                    "intent": plan.intent,
+                    "complexity": plan.complexity,
+                    "guardrail_flags": guardrail_flags,
+                },
+            )
+
+        start = time.perf_counter()
+        chunks: List[str] = []
+        prompt_tokens = plan.estimated_tokens
+        completion_tokens = 0
+        is_mock = False
+        error_msg: Optional[str] = None
+        breaker = self.circuits.get(selected.id)
+        created_ts = int(time.time())
+
+        async for chunk in provider.stream_complete(
+            model_id=selected.provider_model_id,
+            messages=msg_dicts,
+            max_tokens=request.max_tokens,
+            temperature=request.temperature,
+            api_key_override=self.provider_keys.get(selected.provider),
+            base_url_override=selected.base_url,
+        ):
+            if chunk.error:
+                error_msg = chunk.error
+                breaker.record_failure()
+                if openai_format:
+                    yield f"data: {json.dumps({'error': {'message': error_msg}})}\n\n"
+                else:
+                    yield self._sse("error", {"error": error_msg})
+                break
+            if chunk.delta:
+                chunks.append(chunk.delta)
+                if openai_format:
+                    oai_chunk = {
+                        "id": f"chatcmpl-{req_id}",
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": selected.id,
+                        "choices": [{"index": 0, "delta": {"content": chunk.delta}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(oai_chunk)}\n\n"
+                else:
+                    yield self._sse("delta", {"content": chunk.delta})
+            if chunk.done:
+                is_mock = chunk.is_mock
+                prompt_tokens = chunk.prompt_tokens or prompt_tokens
+                completion_tokens = chunk.completion_tokens or max(1, sum(len(c) for c in chunks) // 4)
+
+        full_text = "".join(chunks)
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        tps = round(completion_tokens / (latency_ms / 1000.0), 2) if latency_ms > 0 and completion_tokens else 0.0
+        if not error_msg:
+            breaker.record_success()
+        cost = (
+            0.0
+            if (is_mock or error_msg)
+            else round(((prompt_tokens + completion_tokens) / 1000.0) * selected.cost_per_1k_tokens, 6)
+        )
+
+        if not error_msg:
+            factory = get_session_factory()
+            async with factory() as stream_db:
+                helper = ChatService(
+                    db=stream_db,
+                    providers=self.providers,
+                    circuits=self.circuits,
+                    provider_keys=self.provider_keys,
+                )
+                await helper._persist_turn(
+                    session_id=request.session_id,
+                    user_prompt=user_prompt_text,
+                    assistant_text=full_text,
+                    request_id=req_id,
+                    model=selected,
+                    strategy_used=plan.strategy_used,
+                    routing_policy=plan.routing_policy,
+                    intent=plan.intent,
+                    complexity=plan.complexity,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    latency_ms=latency_ms,
+                    tokens_per_second=tps,
+                    cost_estimate=cost,
+                    guardrail_flags=guardrail_flags,
+                    fallback_triggered=False,
+                    fallback_from=None,
+                )
+
+            if openai_format:
+                final_chunk = {
+                    "id": f"chatcmpl-{req_id}",
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": selected.id,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(final_chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+            else:
+                yield self._sse(
+                    "done",
+                    {
+                        "request_id": req_id,
+                        "session_id": request.session_id,
+                        "selected_model": selected.id,
+                        "latency_ms": latency_ms,
+                        "tokens_per_second": tps,
+                        "estimated_cost": cost,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "is_mock": is_mock,
+                    },
+                )
+
+    async def _prepare_execution(self, request: ChatCompletionRequest):
+        last_user = next((m.content.strip() for m in reversed(request.messages) if m.role == "user"), "")
+        if not last_user:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="At least one non-empty user message is required.",
+            )
+
+        await enforce_daily_budget(self.db)
+
+        guard_mode = get_settings().GUARDRAILS_MODE
+        all_flags: List[str] = []
+        sanitized_messages: List[Dict[str, str]] = []
+        sanitized_last_user = last_user
+
+        for msg in request.messages:
+            if msg.role == "user":
+                outcome = evaluate_guardrails(msg.content, mode=guard_mode)
+                if outcome.blocked:
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=outcome.block_reason)
+                for flag in outcome.flags:
+                    if flag not in all_flags:
+                        all_flags.append(flag)
+                sanitized_messages.append({"role": msg.role, "content": outcome.sanitized_text})
+                sanitized_last_user = outcome.sanitized_text.strip()
+            else:
+                sanitized_messages.append({"role": msg.role, "content": msg.content})
+
+        session_obj: Optional[ChatSession] = None
+        if request.session_id:
+            session_obj = await self.db.get(ChatSession, request.session_id)
+            if session_obj is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
+
+        try:
+            plan = self.router.analyze_prompt(
+                prompt=sanitized_last_user,
+                preferred_model=request.preferred_model or (session_obj.preferred_model if session_obj else None),
+                max_tokens=request.max_tokens,
+                routing_policy=request.routing_policy or (session_obj.routing_policy if session_obj else "balanced"),
+                live_providers=self._live_providers(),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ConnectionAbortedError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+        if session_obj and session_obj.system_prompt and not any(m["role"] == "system" for m in sanitized_messages):
+            sanitized_messages.insert(0, {"role": "system", "content": session_obj.system_prompt})
+
+        return plan, sanitized_messages, sanitized_last_user, all_flags
+
+    async def _persist_turn(
+        self,
+        session_id: Optional[str],
+        user_prompt: str,
+        assistant_text: str,
+        request_id: str,
+        model: ModelSpec,
+        strategy_used: str,
+        routing_policy: str,
+        intent: str,
+        complexity: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        latency_ms: float,
+        tokens_per_second: float,
+        cost_estimate: float,
+        guardrail_flags: List[str],
+        fallback_triggered: bool,
+        fallback_from: Optional[str],
+    ) -> None:
+        if session_id:
+            sess = await self.db.get(ChatSession, session_id)
+            if sess is not None:
+                now = datetime.now(timezone.utc)
+                if sess.title == "New Chat":
+                    sess.title = user_prompt[:60] + ("..." if len(user_prompt) > 60 else "")
+                sess.updated_at = now
+                self.db.add(ChatMessage(session_id=session_id, role="user", content=user_prompt, created_at=now))
+                self.db.add(
+                    ChatMessage(
+                        session_id=session_id,
+                        role="assistant",
+                        content=assistant_text,
+                        model_used=model.id,
+                        strategy_used=strategy_used,
+                        latency_ms=latency_ms,
+                        cost_estimate=cost_estimate,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        created_at=now,
+                    )
+                )
+
+        self.db.add(
+            InferenceLog(
+                request_id=request_id,
+                prompt=user_prompt,
+                selected_model=model.id,
+                strategy_used=strategy_used,
+                routing_policy=routing_policy,
+                intent=intent,
+                complexity=complexity,
+                response_text=assistant_text,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                latency_ms=latency_ms,
+                tokens_per_second=tokens_per_second,
+                cost_estimate=cost_estimate,
+                status="success",
+                cache_hit=False,
+                cache_type="miss",
+                guardrail_flags=",".join(guardrail_flags),
+                fallback_triggered=fallback_triggered,
+                fallback_from=fallback_from,
+            )
+        )
+        await self.db.commit()
+
+    @staticmethod
+    def _sse(event_name: str, payload: dict) -> str:
+        return f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
+
+    @staticmethod
+    def _to_session_detail(sess: ChatSession, msgs: List[ChatMessage]) -> ChatSessionDetail:
+        return ChatSessionDetail(
+            id=sess.id,
+            title=sess.title,
+            system_prompt=sess.system_prompt,
+            routing_policy=sess.routing_policy,
+            preferred_model=sess.preferred_model,
+            messages=[
+                ChatMessageRecord(
+                    id=m.id,
+                    role=m.role,
+                    content=m.content,
+                    model_used=m.model_used,
+                    strategy_used=m.strategy_used,
+                    latency_ms=round(float(m.latency_ms or 0.0), 2),
+                    cost_estimate=round(float(m.cost_estimate or 0.0), 6),
+                    prompt_tokens=int(m.prompt_tokens or 0),
+                    completion_tokens=int(m.completion_tokens or 0),
+                    created_at=m.created_at.isoformat(),
+                )
+                for m in msgs
+            ],
+            created_at=sess.created_at.isoformat(),
+            updated_at=sess.updated_at.isoformat(),
+        )

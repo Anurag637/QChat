@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>QChat | Multi-Provider &amp; Local LLM Gateway</title>
+  <meta name="description" content="QChat v3.1 LLM Inference Gateway — Google Gemini, Groq, OpenRouter, Hugging Face, and local downloaded models.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-wrap">
+        <div class="brand-mark" aria-hidden="true">Q</div>
+        <div>
+          <span class="brand-title">QChat Gateway <span class="version-pill">v3.1</span></span>
+          <span class="brand-subtitle">Google · Groq · OpenRouter · Hugging Face · Local (Ollama / LM Studio)</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="api-key-bar" class="api-key-bar" hidden>
+          <label for="api-key-input" class="sr-only">Gateway API Key</label>
+          <input
+            type="password"
+            id="api-key-input"
+            name="api_key"
+            placeholder="Enter X-API-Key"
+            autocomplete="current-password"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+          >
+        </div>
+
+        <div class="status-pill" aria-live="polite">
+          <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+          <span id="health-status">Checking gateway...</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="tabs-shell">
+      <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Gateway workspace">
+        <button type="button" role="tab" id="tab-btn-chat" aria-selected="true" focusgroupstart>
+          Chat Studio
+        </button>
+        <button type="button" role="tab" id="tab-btn-lab" aria-selected="false">
+          Routing &amp; Arena Lab
+        </button>
+        <button type="button" role="tab" id="tab-btn-providers" aria-selected="false">
+          Providers &amp; Local
+        </button>
+        <button type="button" role="tab" id="tab-btn-metrics" aria-selected="false">
+          Observability
+        </button>
+        <button type="button" role="tab" id="tab-btn-models" aria-selected="false">
+          Models Registry
+        </button>
+      </div>
+
+      <!-- ===================== TAB 1: CHAT STUDIO ===================== -->
+      <section role="tabpanel" id="panel-chat" aria-labelledby="tab-btn-chat" tabindex="0">
+        <div class="chat-workspace">
+          <aside class="card sessions-sidebar" aria-label="Chat sessions">
+            <div class="sidebar-header">
+              <h2>Sessions</h2>
+              <button type="button" id="new-session-btn" class="btn-secondary btn-compact">+ New</button>
+            </div>
+            <div id="sessions-list" class="sessions-list"></div>
+          </aside>
+
+          <div class="card chat-main">
+            <div class="chat-toolbar">
+              <div class="field">
+                <label for="chat-policy">Routing Policy</label>
+                <select id="chat-policy" name="chat_policy" class="model-select">
+                  <option value="balanced">Balanced</option>
+                  <option value="local_first">Local First (Offline)</option>
+                  <option value="cost_saver">Cost Saver</option>
+                  <option value="speed_first">Speed First</option>
+                  <option value="quality_max">Quality Max</option>
+                </select>
+              </div>
+
+              <div class="field field-wide">
+                <label for="chat-model">Model Selection</label>
+                <select id="chat-model" name="chat_model" class="model-select">
+                  <option value="">Auto-Route (Smart Router)</option>
+                </select>
+              </div>
+
+              <div class="checkbox-field">
+                <input type="checkbox" id="chat-stream-toggle" name="stream" checked>
+                <label for="chat-stream-toggle">SSE Stream</label>
+              </div>
+            </div>
+
+            <details class="system-prompt-details">
+              <summary>System Prompt</summary>
+              <div class="field system-prompt-inner">
+                <label for="chat-system-prompt" class="sr-only">System Prompt</label>
+                <textarea
+                  id="chat-system-prompt"
+                  name="system_prompt"
+                  rows="2"
+                  placeholder="Optional system instruction (e.g., Answer concisely with Python examples)."
+                ></textarea>
+              </div>
+            </details>
+
+            <div id="chat-thread" class="chat-thread" aria-live="polite">
+              <div id="chat-empty" class="empty-state">
+                <p>Start a multi-turn conversation across Google Gemini, Groq, OpenRouter, Hugging Face, or your locally downloaded models.</p>
+              </div>
+            </div>
+
+            <div id="chat-status" class="form-status" role="status" aria-live="polite"></div>
+
+            <form id="chat-form" class="chat-composer" novalidate>
+              <div class="field chat-input-wrap">
+                <label for="chat-input" class="sr-only">Message</label>
+                <textarea
+                  id="chat-input"
+                  name="message"
+                  rows="3"
+                  required
+                  placeholder="Message QChat... (Enter to send, Shift+Enter for newline)"
+                ></textarea>
+              </div>
+              <div class="chat-composer-actions">
+                <button type="submit" id="chat-send-btn" class="btn-primary">Send</button>
+                <button type="button" id="chat-stop-btn" class="btn-secondary" hidden>Stop</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== TAB 2: ROUTING & ARENA LAB ===================== -->
+      <section role="tabpanel" id="panel-lab" aria-labelledby="tab-btn-lab" hidden>
+        <div class="panel-inner">
+          <div class="section-intro">
+            <h1>Routing, Guardrails &amp; Arena Lab</h1>
+            <p>Load parameterized templates, test PII guardrails &amp; semantic cache, inspect candidate scoring, or benchmark models side-by-side.</p>
+          </div>
+
+          <div class="presets-bar" aria-label="Prompt presets">
+            <span class="hint">Quick Presets:</span>
+            <button type="button" class="btn-secondary btn-compact preset-btn" data-preset="fact">Quick Fact</button>
+            <button type="button" class="btn-secondary btn-compact preset-btn" data-preset="code">Python Refactor</button>
+            <button type="button" class="btn-secondary btn-compact preset-btn" data-preset="arch">System Architecture</button>
+            <button type="button" class="btn-secondary btn-compact preset-btn" data-preset="pii">PII Guardrail Test</button>
+          </div>
+
+          <div class="playground-grid">
+            <form id="analyze-form" class="card form-card" aria-labelledby="prompt-form-heading" novalidate>
+              <h2 id="prompt-form-heading">Prompt, Policy &amp; Templates</h2>
+
+              <div class="controls-row">
+                <div class="field field-wide">
+                  <label for="template-select">Prompt Template</label>
+                  <select id="template-select" name="template_id" class="model-select">
+                    <option value="">Custom Prompt</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="guardrails-mode">Guardrails</label>
+                  <select id="guardrails-mode" name="guardrails_mode" class="model-select">
+                    <option value="redact">Redact PII</option>
+                    <option value="audit">Audit Only</option>
+                    <option value="block">Block Sensitive</option>
+                    <option value="off">Off</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="template-vars-box" class="template-vars-box" hidden></div>
+
+              <div class="field">
+                <label for="prompt-input">Prompt <span aria-hidden="true">*</span></label>
+                <textarea
+                  id="prompt-input"
+                  name="prompt"
+                  rows="5"
+                  required
+                  aria-describedby="prompt-help"
+                  placeholder="Enter a prompt or pick a template above..."
+                ></textarea>
+                <span id="prompt-help" class="hint">Press Ctrl+Enter (or Cmd+Enter) to submit.</span>
+              </div>
+
+              <div class="controls-row">
+                <div class="field">
+                  <label for="routing-policy">Routing Policy</label>
+                  <select id="routing-policy" name="routing_policy" class="model-select">
+                    <option value="balanced">Balanced</option>
+                    <option value="local_first">Local First (Offline)</option>
+                    <option value="cost_saver">Cost Saver</option>
+                    <option value="speed_first">Speed First</option>
+                    <option value="quality_max">Quality Max</option>
+                  </select>
+                </div>
+
+                <div class="field field-wide">
+                  <label for="preferred-model">Model Override</label>
+                  <select id="preferred-model" name="preferred_model" class="model-select">
+                    <option value="">Auto-Route (Smart Router)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="controls-row">
+                <div class="field">
+                  <label for="max-tokens">Max Tokens</label>
+                  <input type="number" id="max-tokens" name="max_tokens" value="1024" min="16" max="8192" step="1">
+                </div>
+
+                <div class="field">
+                  <label for="temperature">Temperature</label>
+                  <input type="number" id="temperature" name="temperature" value="0.7" min="0" max="2" step="0.1">
+                </div>
+
+                <div class="field">
+                  <label for="max-cost">Max Cost ($)</label>
+                  <input type="number" id="max-cost" name="max_cost_usd" placeholder="No cap" min="0.0001" max="10" step="0.0001">
+                </div>
+              </div>
+
+              <div class="controls-row shadow-controls">
+                <div class="checkbox-field">
+                  <input type="checkbox" id="semantic-cache" name="semantic_cache" checked>
+                  <label for="semantic-cache">Semantic Cache</label>
+                </div>
+
+                <div class="checkbox-field">
+                  <input type="checkbox" id="shadow-mode" name="shadow_mode">
+                  <label for="shadow-mode">Shadow Compare</label>
+                </div>
+
+                <div class="field field-wide">
+                  <label for="shadow-model">Shadow Candidate</label>
+                  <select id="shadow-model" name="shadow_model" class="model-select">
+                    <option value="">Auto-Pick Runner-Up</option>
+                  </select>
+                </div>
+              </div>
+
+              <details class="system-prompt-details">
+                <summary>Save Current Prompt as Reusable Template</summary>
+                <div class="save-template-row">
+                  <label for="new-template-name" class="sr-only">Template Name</label>
+                  <input type="text" id="new-template-name" placeholder="Template name (e.g., Unit Test Writer)">
+                  <button type="button" id="save-template-btn" class="btn-secondary btn-compact">Save Template</button>
+                </div>
+              </details>
+
+              <div id="form-status" class="form-status" role="status" aria-live="polite"></div>
+
+              <div class="form-actions">
+                <button type="submit" id="submit-btn" class="btn-primary">Execute &amp; Inspect</button>
+                <button type="button" id="arena-btn" class="btn-secondary">Run 3-Model Arena</button>
+                <button type="button" id="clear-btn" class="btn-secondary">Clear</button>
+              </div>
+            </form>
+
+            <div class="card results-card" aria-live="polite">
+              <h2>Routing Decision &amp; Benchmark Output</h2>
+
+              <div id="results-empty" class="empty-state">
+                <p>Run a prompt to inspect candidate score bars, guardrails, semantic cache, or launch a 3-model concurrent Arena benchmark.</p>
+              </div>
+
+              <div id="results-loading" class="loading-state" hidden>
+                <div class="spinner" aria-hidden="true"></div>
+                <span>Running gateway pipeline...</span>
+              </div>
+
+              <div id="results-content" class="results-content" hidden>
+                <div class="kpi-grid">
+                  <div class="kpi-item">
+                    <span class="kpi-label">Selected Model</span>
+                    <strong id="res-model" class="kpi-value mono"></strong>
+                  </div>
+                  <div class="kpi-item">
+                    <span class="kpi-label">Strategy</span>
+                    <strong id="res-strategy" class="kpi-value"></strong>
+                  </div>
+                  <div class="kpi-item">
+                    <span class="kpi-label">Latency / Speed</span>
+                    <strong id="res-latency" class="kpi-value"></strong>
+                  </div>
+                  <div class="kpi-item">
+                    <span class="kpi-label">Est. Cost</span>
+                    <strong id="res-cost" class="kpi-value mono"></strong>
+                  </div>
+                  <div class="kpi-item">
+                    <span class="kpi-label">Tokens (In / Out)</span>
+                    <strong id="res-tokens" class="kpi-value mono"></strong>
+                  </div>
+                  <div class="kpi-item">
+                    <span class="kpi-label">Cache &amp; Guardrails</span>
+                    <strong id="res-mode" class="kpi-value"></strong>
+                  </div>
+                </div>
+
+                <div class="response-box">
+                  <h3>Primary Response</h3>
+                  <pre id="res-text" class="response-text"></pre>
+                </div>
+
+                <div id="shadow-box" class="shadow-box" hidden>
+                  <div class="shadow-header">
+                    <h3>Shadow Comparison</h3>
+                    <span id="shadow-meta" class="badge mono"></span>
+                  </div>
+                  <pre id="shadow-text" class="response-text"></pre>
+                </div>
+
+                <details class="candidates-details" open>
+                  <summary>Router Score Breakdown</summary>
+                  <div id="score-breakdown" class="score-breakdown"></div>
+                </details>
+              </div>
+
+              <div id="arena-content" class="results-content" hidden>
+                <div class="badge-row">
+                  <span id="arena-fastest" class="badge ok"></span>
+                  <span id="arena-cheapest" class="badge"></span>
+                </div>
+                <div id="arena-grid" class="arena-grid"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== TAB 3: PROVIDERS & LOCAL ===================== -->
+      <section role="tabpanel" id="panel-providers" aria-labelledby="tab-btn-providers" hidden>
+        <div class="panel-inner">
+          <div class="section-intro">
+            <h1>Providers, API Keys &amp; Local Downloaded Models</h1>
+            <p>Connect Google Gemini, Groq, OpenRouter, and Hugging Face via `.env` or browser session keys (BYOK), and auto-discover models downloaded locally on your machine.</p>
+          </div>
+
+          <div id="providers-status" class="form-status" role="status" aria-live="polite"></div>
+
+          <div id="providers-status-grid" class="overview-grid"></div>
+
+          <div class="playground-grid">
+            <form id="byok-form" class="card" novalidate>
+              <h2>Browser Session API Keys (BYOK)</h2>
+              <p class="hint">Keys entered here stay in browser `sessionStorage` and are sent per request without saving to disk or logs.</p>
+
+              <div class="field">
+                <label for="key-google">Google Gemini API Key</label>
+                <input type="password" id="key-google" placeholder="AIza... (optional if set in .env)" autocomplete="off">
+              </div>
+
+              <div class="field">
+                <label for="key-groq">Groq API Key</label>
+                <input type="password" id="key-groq" placeholder="gsk_... (optional if set in .env)" autocomplete="off">
+              </div>
+
+              <div class="field">
+                <label for="key-openrouter">OpenRouter API Key</label>
+                <input type="password" id="key-openrouter" placeholder="sk-or-... (optional if set in .env)" autocomplete="off">
+              </div>
+
+              <div class="field">
+                <label for="key-hf">Hugging Face Token</label>
+                <input type="password" id="key-hf" placeholder="hf_... (optional if set in .env)" autocomplete="off">
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn-primary">Save Session Keys</button>
+                <button type="button" id="clear-byok-btn" class="btn-secondary">Clear Keys</button>
+              </div>
+            </form>
+
+            <div class="panel-inner">
+              <form id="local-discover-form" class="card" novalidate>
+                <h2>Local Downloaded Models (Ollama / LM Studio / llama.cpp)</h2>
+                <p class="hint">Automatically scans Ollama (`http://localhost:11434`) and LM Studio (`http://localhost:1234/v1`), or specify a custom local loopback URL.</p>
+
+                <div class="field">
+                  <label for="local-url-input">Local Server URL (optional)</label>
+                  <input
+                    type="url"
+                    id="local-url-input"
+                    placeholder="http://localhost:11434 or http://localhost:1234/v1"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                  >
+                </div>
+
+                <button type="submit" id="scan-local-btn" class="btn-primary">Scan Local Models</button>
+                <div id="local-discovered-list" class="sessions-list"></div>
+              </form>
+
+              <form id="custom-model-form" class="card" novalidate>
+                <h2>Register Custom Model</h2>
+                <p class="hint">Add any custom model ID from Hugging Face, OpenRouter, Google, Groq, or Local GGUF runners.</p>
+
+                <div class="controls-row">
+                  <div class="field">
+                    <label for="custom-provider">Provider</label>
+                    <select id="custom-provider" class="model-select">
+                      <option value="google">Google Gemini</option>
+                      <option value="groq">Groq</option>
+                      <option value="openrouter">OpenRouter</option>
+                      <option value="huggingface">Hugging Face</option>
+                      <option value="local">Local (On-Device)</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label for="custom-tier">Tier</label>
+                    <select id="custom-tier" class="model-select">
+                      <option value="fast">Fast</option>
+                      <option value="standard">Standard</option>
+                      <option value="capable" selected>Capable</option>
+                      <option value="premium">Premium</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="controls-row">
+                  <div class="field field-wide">
+                    <label for="custom-model-id">Model ID <span aria-hidden="true">*</span></label>
+                    <input type="text" id="custom-model-id" required placeholder="e.g., meta-llama/Llama-3.1-8B-Instruct or qwen2.5:7b">
+                  </div>
+                  <div class="field">
+                    <label for="custom-display-name">Display Name</label>
+                    <input type="text" id="custom-display-name" placeholder="Optional label">
+                  </div>
+                </div>
+
+                <div class="controls-row">
+                  <div class="field">
+                    <label for="custom-cost">Cost / 1K ($)</label>
+                    <input type="number" id="custom-cost" value="0.0002" min="0" max="1" step="0.00001">
+                  </div>
+                  <div class="field field-wide">
+                    <label for="custom-base-url">Local Base URL (Local only)</label>
+                    <input type="url" id="custom-base-url" placeholder="http://localhost:11434/v1">
+                  </div>
+                </div>
+
+                <button type="submit" class="btn-secondary">Add Model to Registry</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== TAB 4: OBSERVABILITY ===================== -->
+      <section role="tabpanel" id="panel-metrics" aria-labelledby="tab-btn-metrics" hidden>
+        <div class="panel-inner">
+          <div class="section-header-row">
+            <div class="section-intro">
+              <h1>Observability &amp; Resilience</h1>
+              <p>SQL telemetry, P50/P95 latency, throughput, daily budget burn, circuit states, and Prometheus metrics.</p>
+            </div>
+            <div class="toolbar-actions">
+              <div class="checkbox-field">
+                <input type="checkbox" id="auto-refresh-toggle">
+                <label for="auto-refresh-toggle">Auto-Refresh (10s)</label>
+              </div>
+              <button type="button" id="refresh-metrics-btn" class="btn-secondary">Refresh</button>
+              <button type="button" id="export-csv-btn" class="btn-secondary">Export CSV</button>
+              <button type="button" id="export-json-btn" class="btn-secondary">Export JSON</button>
+              <button type="button" id="reset-circuits-btn" class="btn-secondary">Reset Circuits</button>
+              <a href="/metrics" target="_blank" rel="noopener" class="btn-secondary link-btn">Prometheus</a>
+            </div>
+          </div>
+
+          <div id="metrics-status" class="form-status" role="status" aria-live="polite"></div>
+          <div id="metrics-overview" class="overview-grid"></div>
+
+          <div id="budget-card" class="card" hidden>
+            <div class="badge-row">
+              <h2>Daily Budget Utilization</h2>
+              <span id="budget-label" class="mono"></span>
+            </div>
+            <progress id="budget-progress" class="score-progress" value="0" max="100" aria-label="Daily budget utilization"></progress>
+          </div>
+
+          <div class="card">
+            <h2>Model Latency &amp; Request Chart</h2>
+            <div id="metrics-chart-wrap" class="chart-wrap"></div>
+          </div>
+
+          <div class="card">
+            <h2>Circuit Breakers</h2>
+            <div id="circuits-grid" class="circuits-grid"></div>
+          </div>
+
+          <div class="card">
+            <h2>Per-Model Performance</h2>
+            <div id="per-model-stats" class="model-stats-grid"></div>
+          </div>
+
+          <div class="card">
+            <div tabindex="0" role="region" aria-labelledby="logs-table-caption" class="table-wrapper">
+              <table class="logs-table">
+                <caption id="logs-table-caption">Recent Gateway Requests</caption>
+                <thead>
+                  <tr>
+                    <th>Request ID</th>
+                    <th>Model</th>
+                    <th>Policy</th>
+                    <th>Intent</th>
+                    <th>Latency</th>
+                    <th>Cost</th>
+                    <th>Cache / Guardrails</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="recent-logs-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== TAB 5: MODELS REGISTRY ===================== -->
+      <section role="tabpanel" id="panel-models" aria-labelledby="tab-btn-models" hidden>
+        <div class="panel-inner">
+          <div class="section-header-row">
+            <div class="section-intro">
+              <h1>Models Registry</h1>
+              <p>All Google Gemini, Groq, OpenRouter, Hugging Face, and Local models exposed via <code>/api/v1/models</code> and <code>/v1/models</code>.</p>
+            </div>
+            <search>
+              <form id="models-filter-form" class="models-filter-bar" role="search">
+                <label for="models-search" class="sr-only">Filter models</label>
+                <input
+                  type="search"
+                  id="models-search"
+                  name="q"
+                  placeholder="Search models or capabilities..."
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                >
+                <label for="models-provider-filter" class="sr-only">Provider</label>
+                <select id="models-provider-filter" name="provider" class="model-select">
+                  <option value="">All Providers</option>
+                  <option value="google">Google Gemini</option>
+                  <option value="groq">Groq</option>
+                  <option value="openrouter">OpenRouter</option>
+                  <option value="huggingface">Hugging Face</option>
+                  <option value="local">Local (Downloaded)</option>
+                </select>
+              </form>
+            </search>
+          </div>
+
+          <div id="models-status" class="form-status" role="status" aria-live="polite"></div>
+          <div id="models-grid" class="models-grid"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
