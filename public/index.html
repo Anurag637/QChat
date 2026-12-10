@@ -3,19 +3,21 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="dark light">
+  <meta name="color-scheme" content="light dark">
+  <script src="theme.js"></script>
   <title>QChat | Multi-Provider &amp; Local LLM Gateway</title>
-  <meta name="description" content="QChat v3.1 LLM Inference Gateway — Google Gemini, Groq, OpenRouter, Hugging Face, and local downloaded models.">
+  <meta name="description" content="QChat v3.1 Smart LLM Gateway — route, chat, and benchmark across Google Gemini, Groq, OpenRouter, Hugging Face, and local models.">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <div class="app-shell">
     <header class="topbar">
       <div class="brand-wrap">
-        <div class="brand-mark" aria-hidden="true">Q</div>
-        <div>
-          <span class="brand-title">QChat Gateway <span class="version-pill">v3.1</span></span>
-          <span class="brand-subtitle">Google · Groq · OpenRouter · Hugging Face · Local (Ollama / LM Studio)</span>
+        <img class="brand-logo" src="favicon.svg" width="38" height="38" alt="" aria-hidden="true">
+        <div class="brand-text">
+          <span class="brand-title">QChat Gateway <span class="version-pill mono">v3.1</span></span>
+          <span class="brand-subtitle">Google · Groq · OpenRouter · Hugging Face · Local</span>
         </div>
       </div>
 
@@ -26,7 +28,7 @@
             type="password"
             id="api-key-input"
             name="api_key"
-            placeholder="Enter X-API-Key"
+            placeholder="Gateway X-API-Key"
             autocomplete="current-password"
             autocorrect="off"
             autocapitalize="none"
@@ -34,28 +36,44 @@
           >
         </div>
 
+        <button type="button" id="demo-cta-btn" class="pill-btn pill-warn" hidden>
+          Demo Mode · Connect Keys
+        </button>
+
         <div class="status-pill" aria-live="polite">
           <span id="status-dot" class="status-dot" aria-hidden="true"></span>
-          <span id="health-status">Checking gateway...</span>
+          <span id="health-status">Connecting...</span>
         </div>
+
+        <button type="button" id="theme-toggle-btn" class="icon-toggle-btn" aria-label="Toggle color theme">
+          <svg class="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <svg class="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/>
+          </svg>
+          <span class="sr-only theme-label-light">Switch to light theme</span>
+          <span class="sr-only theme-label-dark">Switch to dark theme</span>
+        </button>
       </div>
     </header>
 
     <div class="tabs-shell">
       <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Gateway workspace">
-        <button type="button" role="tab" id="tab-btn-chat" aria-selected="true" focusgroupstart>
+        <button type="button" role="tab" id="tab-btn-chat" class="tab-item icon-start" aria-selected="true" focusgroupstart>
           Chat Studio
         </button>
-        <button type="button" role="tab" id="tab-btn-lab" aria-selected="false">
+        <button type="button" role="tab" id="tab-btn-lab" class="tab-item icon-start" aria-selected="false">
           Routing &amp; Arena Lab
         </button>
-        <button type="button" role="tab" id="tab-btn-providers" aria-selected="false">
+        <button type="button" role="tab" id="tab-btn-providers" class="tab-item icon-start" aria-selected="false">
           Providers &amp; Local
         </button>
-        <button type="button" role="tab" id="tab-btn-metrics" aria-selected="false">
+        <button type="button" role="tab" id="tab-btn-metrics" class="tab-item icon-start" aria-selected="false">
           Observability
         </button>
-        <button type="button" role="tab" id="tab-btn-models" aria-selected="false">
+        <button type="button" role="tab" id="tab-btn-models" class="tab-item icon-start" aria-selected="false">
           Models Registry
         </button>
       </div>
@@ -65,7 +83,7 @@
         <div class="chat-workspace">
           <aside class="card sessions-sidebar" aria-label="Chat sessions">
             <div class="sidebar-header">
-              <h2>Sessions</h2>
+              <h2>Conversations</h2>
               <button type="button" id="new-session-btn" class="btn-secondary btn-compact">+ New</button>
             </div>
             <div id="sessions-list" class="sessions-list"></div>
@@ -74,18 +92,18 @@
           <div class="card chat-main">
             <div class="chat-toolbar">
               <div class="field">
-                <label for="chat-policy">Routing Policy</label>
+                <label for="chat-policy">Policy</label>
                 <select id="chat-policy" name="chat_policy" class="model-select">
-                  <option value="balanced">Balanced</option>
-                  <option value="local_first">Local First (Offline)</option>
-                  <option value="cost_saver">Cost Saver</option>
+                  <option value="balanced">Balanced (Auto)</option>
                   <option value="speed_first">Speed First</option>
+                  <option value="cost_saver">Cost Saver</option>
                   <option value="quality_max">Quality Max</option>
+                  <option value="local_first">Local First (Offline)</option>
                 </select>
               </div>
 
               <div class="field field-wide">
-                <label for="chat-model">Model Selection</label>
+                <label for="chat-model">Model</label>
                 <select id="chat-model" name="chat_model" class="model-select">
                   <option value="">Auto-Route (Smart Router)</option>
                 </select>
@@ -97,22 +115,50 @@
               </div>
             </div>
 
-            <details class="system-prompt-details">
-              <summary>System Prompt</summary>
-              <div class="field system-prompt-inner">
-                <label for="chat-system-prompt" class="sr-only">System Prompt</label>
-                <textarea
-                  id="chat-system-prompt"
-                  name="system_prompt"
-                  rows="2"
-                  placeholder="Optional system instruction (e.g., Answer concisely with Python examples)."
-                ></textarea>
+            <details class="accordion-item system-prompt-details">
+              <summary>System Instruction</summary>
+              <div class="accordion-body">
+                <div class="field">
+                  <label for="chat-system-prompt" class="sr-only">System Prompt</label>
+                  <textarea
+                    id="chat-system-prompt"
+                    name="system_prompt"
+                    rows="2"
+                    placeholder="Optional system instruction (e.g., Answer concisely with runnable code)."
+                  ></textarea>
+                </div>
               </div>
             </details>
 
             <div id="chat-thread" class="chat-thread" aria-live="polite">
-              <div id="chat-empty" class="empty-state">
-                <p>Start a multi-turn conversation across Google Gemini, Groq, OpenRouter, Hugging Face, or your locally downloaded models.</p>
+              <div id="chat-empty" class="chat-hero">
+                <img src="favicon.svg" width="44" height="44" alt="" aria-hidden="true" class="hero-icon">
+                <h1>What should QChat route today?</h1>
+                <p class="hero-sub">Smart prompt routing, SSE streaming, automatic provider fallback, and multi-turn memory across 5 ecosystems.</p>
+
+                <div id="chat-demo-banner" class="callout-banner" hidden>
+                  <span><strong>Demo Mode Active:</strong> Add a free Google Gemini, Groq, OpenRouter, or Hugging Face key for live AI answers.</span>
+                  <button type="button" id="hero-connect-keys-btn" class="btn-secondary btn-compact">Add API Keys</button>
+                </div>
+
+                <div class="starter-grid" aria-label="Starter prompts">
+                  <button type="button" class="starter-chip" data-starter="Write a clean FastAPI health endpoint with pytest unit tests.">
+                    <strong>Python &amp; FastAPI</strong>
+                    <span>Health check + pytest suite</span>
+                  </button>
+                  <button type="button" class="starter-chip" data-starter="Compare PostgreSQL vs SQLite for an early-stage SaaS backend.">
+                    <strong>Architecture</strong>
+                    <span>PostgreSQL vs SQLite trade-offs</span>
+                  </button>
+                  <button type="button" class="starter-chip" data-starter="Explain why an async Python TaskGroup might deadlock and how to fix it.">
+                    <strong>Debugging</strong>
+                    <span>Fix async TaskGroup deadlock</span>
+                  </button>
+                  <button type="button" class="starter-chip" data-starter="Summarize the 5 most impactful REST API security headers.">
+                    <strong>Quick Answer</strong>
+                    <span>Essential API security headers</span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -124,9 +170,9 @@
                 <textarea
                   id="chat-input"
                   name="message"
-                  rows="3"
+                  rows="2"
                   required
-                  placeholder="Message QChat... (Enter to send, Shift+Enter for newline)"
+                  placeholder="Ask anything... (Enter to send, Shift+Enter for new line)"
                 ></textarea>
               </div>
               <div class="chat-composer-actions">
@@ -143,20 +189,20 @@
         <div class="panel-inner">
           <div class="section-intro">
             <h1>Routing, Guardrails &amp; Arena Lab</h1>
-            <p>Load parameterized templates, test PII guardrails &amp; semantic cache, inspect candidate scoring, or benchmark models side-by-side.</p>
+            <p>Test smart router candidate scoring, inspect PII guardrails and semantic cache hits, or benchmark models side-by-side.</p>
           </div>
 
           <div class="presets-bar" aria-label="Prompt presets">
             <span class="hint">Quick Presets:</span>
-            <button type="button" class="btn-secondary btn-compact preset-btn" data-preset="fact">Quick Fact</button>
-            <button type="button" class="btn-secondary btn-compact preset-btn" data-preset="code">Python Refactor</button>
-            <button type="button" class="btn-secondary btn-compact preset-btn" data-preset="arch">System Architecture</button>
-            <button type="button" class="btn-secondary btn-compact preset-btn" data-preset="pii">PII Guardrail Test</button>
+            <button type="button" class="chip-btn preset-btn" data-preset="fact">Quick Fact</button>
+            <button type="button" class="chip-btn preset-btn" data-preset="code">Python Refactor</button>
+            <button type="button" class="chip-btn preset-btn" data-preset="arch">Architecture ADR</button>
+            <button type="button" class="chip-btn preset-btn" data-preset="pii">PII Redaction Test</button>
           </div>
 
           <div class="playground-grid">
             <form id="analyze-form" class="card form-card" aria-labelledby="prompt-form-heading" novalidate>
-              <h2 id="prompt-form-heading">Prompt, Policy &amp; Templates</h2>
+              <h2 id="prompt-form-heading">Prompt &amp; Routing Config</h2>
 
               <div class="controls-row">
                 <div class="field field-wide">
@@ -167,12 +213,13 @@
                 </div>
 
                 <div class="field">
-                  <label for="guardrails-mode">Guardrails</label>
-                  <select id="guardrails-mode" name="guardrails_mode" class="model-select">
-                    <option value="redact">Redact PII</option>
-                    <option value="audit">Audit Only</option>
-                    <option value="block">Block Sensitive</option>
-                    <option value="off">Off</option>
+                  <label for="routing-policy">Routing Policy</label>
+                  <select id="routing-policy" name="routing_policy" class="model-select">
+                    <option value="balanced">Balanced</option>
+                    <option value="speed_first">Speed First</option>
+                    <option value="cost_saver">Cost Saver</option>
+                    <option value="quality_max">Quality Max</option>
+                    <option value="local_first">Local First (Offline)</option>
                   </select>
                 </div>
               </div>
@@ -187,75 +234,82 @@
                   rows="5"
                   required
                   aria-describedby="prompt-help"
-                  placeholder="Enter a prompt or pick a template above..."
+                  placeholder="Enter a prompt, pick a preset above, or choose a template..."
                 ></textarea>
-                <span id="prompt-help" class="hint">Press Ctrl+Enter (or Cmd+Enter) to submit.</span>
+                <span id="prompt-help" class="hint">Tip: Press Ctrl+Enter (or Cmd+Enter) to execute.</span>
               </div>
 
-              <div class="controls-row">
-                <div class="field">
-                  <label for="routing-policy">Routing Policy</label>
-                  <select id="routing-policy" name="routing_policy" class="model-select">
-                    <option value="balanced">Balanced</option>
-                    <option value="local_first">Local First (Offline)</option>
-                    <option value="cost_saver">Cost Saver</option>
-                    <option value="speed_first">Speed First</option>
-                    <option value="quality_max">Quality Max</option>
-                  </select>
-                </div>
+              <div class="accordion" aria-label="Advanced routing settings">
+                <details class="accordion-item">
+                  <summary>Model Override, Limits &amp; Budget</summary>
+                  <div class="accordion-body">
+                    <div class="controls-row">
+                      <div class="field field-wide">
+                        <label for="preferred-model">Model Override</label>
+                        <select id="preferred-model" name="preferred_model" class="model-select">
+                          <option value="">Auto-Route (Smart Router)</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label for="max-cost">Max Cost ($)</label>
+                        <input type="number" id="max-cost" name="max_cost_usd" placeholder="No cap" min="0.0001" max="10" step="0.0001">
+                      </div>
+                    </div>
 
-                <div class="field field-wide">
-                  <label for="preferred-model">Model Override</label>
-                  <select id="preferred-model" name="preferred_model" class="model-select">
-                    <option value="">Auto-Route (Smart Router)</option>
-                  </select>
-                </div>
+                    <div class="controls-row">
+                      <div class="field">
+                        <label for="max-tokens">Max Tokens</label>
+                        <input type="number" id="max-tokens" name="max_tokens" value="1024" min="16" max="8192" step="1">
+                      </div>
+                      <div class="field">
+                        <label for="temperature">Temperature</label>
+                        <input type="number" id="temperature" name="temperature" value="0.7" min="0" max="2" step="0.1">
+                      </div>
+                    </div>
+                  </div>
+                </details>
+
+                <details class="accordion-item">
+                  <summary>Guardrails, Semantic Cache, Shadow &amp; Templates</summary>
+                  <div class="accordion-body">
+                    <div class="controls-row">
+                      <div class="field">
+                        <label for="guardrails-mode">PII Guardrails</label>
+                        <select id="guardrails-mode" name="guardrails_mode" class="model-select">
+                          <option value="redact">Redact PII</option>
+                          <option value="audit">Audit Only</option>
+                          <option value="block">Block Sensitive</option>
+                          <option value="off">Off</option>
+                        </select>
+                      </div>
+
+                      <div class="field field-wide">
+                        <label for="shadow-model">Shadow Candidate</label>
+                        <select id="shadow-model" name="shadow_model" class="model-select">
+                          <option value="">Auto-Pick Runner-Up</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div class="controls-row">
+                      <div class="checkbox-field">
+                        <input type="checkbox" id="semantic-cache" name="semantic_cache" checked>
+                        <label for="semantic-cache">Semantic Cache</label>
+                      </div>
+                      <div class="checkbox-field">
+                        <input type="checkbox" id="shadow-mode" name="shadow_mode">
+                        <label for="shadow-mode">Run Shadow Compare</label>
+                      </div>
+                    </div>
+
+                    <div class="save-template-row">
+                      <label for="new-template-name" class="sr-only">Save current prompt as template</label>
+                      <input type="text" id="new-template-name" placeholder="Save prompt as template (e.g., API Auditor)">
+                      <button type="button" id="save-template-btn" class="btn-secondary btn-compact">Save Template</button>
+                    </div>
+                  </div>
+                </details>
               </div>
-
-              <div class="controls-row">
-                <div class="field">
-                  <label for="max-tokens">Max Tokens</label>
-                  <input type="number" id="max-tokens" name="max_tokens" value="1024" min="16" max="8192" step="1">
-                </div>
-
-                <div class="field">
-                  <label for="temperature">Temperature</label>
-                  <input type="number" id="temperature" name="temperature" value="0.7" min="0" max="2" step="0.1">
-                </div>
-
-                <div class="field">
-                  <label for="max-cost">Max Cost ($)</label>
-                  <input type="number" id="max-cost" name="max_cost_usd" placeholder="No cap" min="0.0001" max="10" step="0.0001">
-                </div>
-              </div>
-
-              <div class="controls-row shadow-controls">
-                <div class="checkbox-field">
-                  <input type="checkbox" id="semantic-cache" name="semantic_cache" checked>
-                  <label for="semantic-cache">Semantic Cache</label>
-                </div>
-
-                <div class="checkbox-field">
-                  <input type="checkbox" id="shadow-mode" name="shadow_mode">
-                  <label for="shadow-mode">Shadow Compare</label>
-                </div>
-
-                <div class="field field-wide">
-                  <label for="shadow-model">Shadow Candidate</label>
-                  <select id="shadow-model" name="shadow_model" class="model-select">
-                    <option value="">Auto-Pick Runner-Up</option>
-                  </select>
-                </div>
-              </div>
-
-              <details class="system-prompt-details">
-                <summary>Save Current Prompt as Reusable Template</summary>
-                <div class="save-template-row">
-                  <label for="new-template-name" class="sr-only">Template Name</label>
-                  <input type="text" id="new-template-name" placeholder="Template name (e.g., Unit Test Writer)">
-                  <button type="button" id="save-template-btn" class="btn-secondary btn-compact">Save Template</button>
-                </div>
-              </details>
 
               <div id="form-status" class="form-status" role="status" aria-live="polite"></div>
 
@@ -267,10 +321,10 @@
             </form>
 
             <div class="card results-card" aria-live="polite">
-              <h2>Routing Decision &amp; Benchmark Output</h2>
+              <h2>Decision &amp; Benchmark Output</h2>
 
               <div id="results-empty" class="empty-state">
-                <p>Run a prompt to inspect candidate score bars, guardrails, semantic cache, or launch a 3-model concurrent Arena benchmark.</p>
+                <p>Run a prompt to inspect candidate scores, guardrails, semantic caching, shadow outputs, or run a 3-model concurrent Arena.</p>
               </div>
 
               <div id="results-loading" class="loading-state" hidden>
@@ -289,16 +343,16 @@
                     <strong id="res-strategy" class="kpi-value"></strong>
                   </div>
                   <div class="kpi-item">
-                    <span class="kpi-label">Latency / Speed</span>
-                    <strong id="res-latency" class="kpi-value"></strong>
+                    <span class="kpi-label">Latency &amp; Speed</span>
+                    <strong id="res-latency" class="kpi-value num"></strong>
                   </div>
                   <div class="kpi-item">
-                    <span class="kpi-label">Est. Cost</span>
-                    <strong id="res-cost" class="kpi-value mono"></strong>
+                    <span class="kpi-label">Estimated Cost</span>
+                    <strong id="res-cost" class="kpi-value mono num"></strong>
                   </div>
                   <div class="kpi-item">
                     <span class="kpi-label">Tokens (In / Out)</span>
-                    <strong id="res-tokens" class="kpi-value mono"></strong>
+                    <strong id="res-tokens" class="kpi-value mono num"></strong>
                   </div>
                   <div class="kpi-item">
                     <span class="kpi-label">Cache &amp; Guardrails</span>
@@ -307,21 +361,36 @@
                 </div>
 
                 <div class="response-box">
-                  <h3>Primary Response</h3>
-                  <pre id="res-text" class="response-text"></pre>
+                  <div class="badge-row">
+                    <h3>Primary Response</h3>
+                  </div>
+                  <div class="copyable">
+                    <span class="copy">
+                      <button type="button" class="copy-button" command="--copy" commandfor="res-text" aria-label="Copy primary response">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                          <rect x="9" y="9" width="13" height="13" rx="2"/>
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                        </svg>
+                      </button>
+                      <span class="tip" role="status"></span>
+                    </span>
+                    <pre id="res-text" class="response-text" tabindex="0"></pre>
+                  </div>
                 </div>
 
                 <div id="shadow-box" class="shadow-box" hidden>
                   <div class="shadow-header">
                     <h3>Shadow Comparison</h3>
-                    <span id="shadow-meta" class="badge mono"></span>
+                    <span id="shadow-meta" class="badge mono num"></span>
                   </div>
                   <pre id="shadow-text" class="response-text"></pre>
                 </div>
 
-                <details class="candidates-details" open>
+                <details class="accordion-item candidates-details" open>
                   <summary>Router Score Breakdown</summary>
-                  <div id="score-breakdown" class="score-breakdown"></div>
+                  <div class="accordion-body">
+                    <div id="score-breakdown" class="score-breakdown"></div>
+                  </div>
                 </details>
               </div>
 
@@ -341,69 +410,112 @@
       <section role="tabpanel" id="panel-providers" aria-labelledby="tab-btn-providers" hidden>
         <div class="panel-inner">
           <div class="section-intro">
-            <h1>Providers, API Keys &amp; Local Downloaded Models</h1>
-            <p>Connect Google Gemini, Groq, OpenRouter, and Hugging Face via `.env` or browser session keys (BYOK), and auto-discover models downloaded locally on your machine.</p>
+            <h1>Providers, API Keys &amp; Local Models</h1>
+            <p>Connect Google Gemini, Groq, OpenRouter, and Hugging Face keys from your browser or server environment, test live connectivity, and manage custom models.</p>
           </div>
 
           <div id="providers-status" class="form-status" role="status" aria-live="polite"></div>
-
           <div id="providers-status-grid" class="overview-grid"></div>
 
           <div class="playground-grid">
             <form id="byok-form" class="card" novalidate>
-              <h2>Browser Session API Keys (BYOK)</h2>
-              <p class="hint">Keys entered here stay in browser `sessionStorage` and are sent per request without saving to disk or logs.</p>
+              <div class="badge-row">
+                <h2>Cloud Provider API Keys (BYOK)</h2>
+                <span class="badge">Direct HTTPS</span>
+              </div>
+              <p class="hint">Keys are stored in browser `sessionStorage` by default (cleared when tab closes), or check below to remember across browser restarts.</p>
 
-              <div class="field">
-                <label for="key-google">Google Gemini API Key</label>
-                <input type="password" id="key-google" placeholder="AIza... (optional if set in .env)" autocomplete="off">
+              <div class="key-group">
+                <div class="field-header">
+                  <label for="key-google">Google Gemini API Key</label>
+                  <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get key ↗</a>
+                </div>
+                <div class="key-input-row">
+                  <input type="password" id="key-google" placeholder="AIza..." autocomplete="off">
+                  <button type="button" class="btn-secondary btn-compact test-key-btn" data-provider="google">Test</button>
+                </div>
               </div>
 
-              <div class="field">
-                <label for="key-groq">Groq API Key</label>
-                <input type="password" id="key-groq" placeholder="gsk_... (optional if set in .env)" autocomplete="off">
+              <div class="key-group">
+                <div class="field-header">
+                  <label for="key-groq">Groq API Key</label>
+                  <a href="https://console.groq.com/keys" target="_blank" rel="noopener">Get key ↗</a>
+                </div>
+                <div class="key-input-row">
+                  <input type="password" id="key-groq" placeholder="gsk_..." autocomplete="off">
+                  <button type="button" class="btn-secondary btn-compact test-key-btn" data-provider="groq">Test</button>
+                </div>
               </div>
 
-              <div class="field">
-                <label for="key-openrouter">OpenRouter API Key</label>
-                <input type="password" id="key-openrouter" placeholder="sk-or-... (optional if set in .env)" autocomplete="off">
+              <div class="key-group">
+                <div class="field-header">
+                  <label for="key-openrouter">OpenRouter API Key</label>
+                  <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">Get key ↗</a>
+                </div>
+                <div class="key-input-row">
+                  <input type="password" id="key-openrouter" placeholder="sk-or-..." autocomplete="off">
+                  <button type="button" class="btn-secondary btn-compact test-key-btn" data-provider="openrouter">Test</button>
+                </div>
               </div>
 
-              <div class="field">
-                <label for="key-hf">Hugging Face Token</label>
-                <input type="password" id="key-hf" placeholder="hf_... (optional if set in .env)" autocomplete="off">
+              <div class="key-group">
+                <div class="field-header">
+                  <label for="key-hf">Hugging Face Access Token</label>
+                  <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener">Get key ↗</a>
+                </div>
+                <div class="key-input-row">
+                  <input type="password" id="key-hf" placeholder="hf_..." autocomplete="off">
+                  <button type="button" class="btn-secondary btn-compact test-key-btn" data-provider="huggingface">Test</button>
+                </div>
+              </div>
+
+              <div class="checkbox-field">
+                <input type="checkbox" id="byok-remember-toggle">
+                <label for="byok-remember-toggle">Remember keys on this browser (localStorage)</label>
               </div>
 
               <div class="form-actions">
-                <button type="submit" class="btn-primary">Save Session Keys</button>
-                <button type="button" id="clear-byok-btn" class="btn-secondary">Clear Keys</button>
+                <button type="submit" class="btn-primary">Save API Keys</button>
+                <button type="button" id="clear-byok-btn" class="btn-secondary">Clear All Keys</button>
               </div>
             </form>
 
             <div class="panel-inner">
-              <form id="local-discover-form" class="card" novalidate>
-                <h2>Local Downloaded Models (Ollama / LM Studio / llama.cpp)</h2>
-                <p class="hint">Automatically scans Ollama (`http://localhost:11434`) and LM Studio (`http://localhost:1234/v1`), or specify a custom local loopback URL.</p>
-
-                <div class="field">
-                  <label for="local-url-input">Local Server URL (optional)</label>
-                  <input
-                    type="url"
-                    id="local-url-input"
-                    placeholder="http://localhost:11434 or http://localhost:1234/v1"
-                    autocorrect="off"
-                    autocapitalize="none"
-                    spellcheck="false"
-                  >
+              <div id="cloud-local-notice" class="card notice-card" hidden>
+                <div class="badge-row">
+                  <h2>Cloud Hosting Notice (Vercel)</h2>
+                  <span class="badge warn">Cloud Deployment</span>
                 </div>
+                <p class="hint">This instance is hosted in the cloud, so it cannot reach <code>localhost:11434</code> (Ollama / LM Studio) on your computer. Use <strong>Google Gemini</strong>, <strong>Groq</strong>, <strong>OpenRouter</strong>, or <strong>Hugging Face</strong> keys on the left, or run QChat locally with <code>start.bat</code> / Docker for offline models.</p>
+              </div>
 
-                <button type="submit" id="scan-local-btn" class="btn-primary">Scan Local Models</button>
-                <div id="local-discovered-list" class="sessions-list"></div>
-              </form>
+              <details id="local-scanner-details" class="card accordion-item" open>
+                <summary>Local Downloaded Models (Ollama / LM Studio / llama.cpp)</summary>
+                <div class="accordion-body">
+                  <form id="local-discover-form" class="nested-form" novalidate>
+                    <p class="hint">Probes local Ollama (<code>http://localhost:11434</code>) and LM Studio (<code>http://localhost:1234/v1</code>) when running on your local machine.</p>
+
+                    <div class="field">
+                      <label for="local-url-input">Local Loopback URL (optional)</label>
+                      <input
+                        type="url"
+                        id="local-url-input"
+                        placeholder="http://localhost:11434 or http://localhost:1234/v1"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                      >
+                    </div>
+
+                    <button type="submit" id="scan-local-btn" class="btn-secondary">Scan Local Models</button>
+                    <div id="local-discovered-list" class="sessions-list"></div>
+                  </form>
+                </div>
+              </details>
 
               <form id="custom-model-form" class="card" novalidate>
                 <h2>Register Custom Model</h2>
-                <p class="hint">Add any custom model ID from Hugging Face, OpenRouter, Google, Groq, or Local GGUF runners.</p>
+                <p class="hint">Add any custom model ID from Hugging Face, OpenRouter, Google, Groq, or Local runners.</p>
 
                 <div class="controls-row">
                   <div class="field">
@@ -431,7 +543,7 @@
                 <div class="controls-row">
                   <div class="field field-wide">
                     <label for="custom-model-id">Model ID <span aria-hidden="true">*</span></label>
-                    <input type="text" id="custom-model-id" required placeholder="e.g., meta-llama/Llama-3.1-8B-Instruct or qwen2.5:7b">
+                    <input type="text" id="custom-model-id" required placeholder="e.g., deepseek-ai/DeepSeek-R1 or gemini-4-hydrogen">
                   </div>
                   <div class="field">
                     <label for="custom-display-name">Display Name</label>
@@ -463,18 +575,18 @@
           <div class="section-header-row">
             <div class="section-intro">
               <h1>Observability &amp; Resilience</h1>
-              <p>SQL telemetry, P50/P95 latency, throughput, daily budget burn, circuit states, and Prometheus metrics.</p>
+              <p>P50/P95 latency, throughput, daily budget burn, circuit states, exports, and Prometheus metrics.</p>
             </div>
             <div class="toolbar-actions">
               <div class="checkbox-field">
                 <input type="checkbox" id="auto-refresh-toggle">
-                <label for="auto-refresh-toggle">Auto-Refresh (10s)</label>
+                <label for="auto-refresh-toggle">Auto (10s)</label>
               </div>
-              <button type="button" id="refresh-metrics-btn" class="btn-secondary">Refresh</button>
-              <button type="button" id="export-csv-btn" class="btn-secondary">Export CSV</button>
-              <button type="button" id="export-json-btn" class="btn-secondary">Export JSON</button>
-              <button type="button" id="reset-circuits-btn" class="btn-secondary">Reset Circuits</button>
-              <a href="/metrics" target="_blank" rel="noopener" class="btn-secondary link-btn">Prometheus</a>
+              <button type="button" id="refresh-metrics-btn" class="btn-secondary btn-compact">Refresh</button>
+              <button type="button" id="export-csv-btn" class="btn-secondary btn-compact">CSV</button>
+              <button type="button" id="export-json-btn" class="btn-secondary btn-compact">JSON</button>
+              <button type="button" id="reset-circuits-btn" class="btn-secondary btn-compact">Reset Circuits</button>
+              <a href="/metrics" target="_blank" rel="noopener" class="btn-secondary btn-compact link-btn">Prometheus ↗</a>
             </div>
           </div>
 
@@ -484,14 +596,14 @@
           <div id="budget-card" class="card" hidden>
             <div class="badge-row">
               <h2>Daily Budget Utilization</h2>
-              <span id="budget-label" class="mono"></span>
+              <span id="budget-label" class="mono num"></span>
             </div>
             <progress id="budget-progress" class="score-progress" value="0" max="100" aria-label="Daily budget utilization"></progress>
           </div>
 
           <div class="card">
-            <h2>Model Latency &amp; Request Chart</h2>
-            <div id="metrics-chart-wrap" class="chart-wrap"></div>
+            <h2>Model Latency &amp; Throughput</h2>
+            <div id="metrics-chart-wrap" class="latency-chart-grid"></div>
           </div>
 
           <div class="card">
@@ -524,6 +636,17 @@
               </table>
             </div>
           </div>
+
+          <details id="prom-preview-details" class="card accordion-item">
+            <summary>Live Prometheus Metrics Preview (/metrics)</summary>
+            <div class="accordion-body">
+              <div class="badge-row">
+                <span class="hint">Fetches authenticated telemetry using your gateway key if required.</span>
+                <button type="button" id="load-prom-btn" class="btn-secondary btn-compact">Load Raw /metrics</button>
+              </div>
+              <pre id="prom-preview-text" class="response-text mono"></pre>
+            </div>
+          </details>
         </div>
       </section>
 
@@ -533,7 +656,7 @@
           <div class="section-header-row">
             <div class="section-intro">
               <h1>Models Registry</h1>
-              <p>All Google Gemini, Groq, OpenRouter, Hugging Face, and Local models exposed via <code>/api/v1/models</code> and <code>/v1/models</code>.</p>
+              <p>Built-in and custom models exposed via <code>/api/v1/models</code> and <code>/v1/models</code>.</p>
             </div>
             <search>
               <form id="models-filter-form" class="models-filter-bar" role="search">

@@ -383,7 +383,21 @@ class ChatService:
         if request.session_id:
             session_obj = await self.db.get(ChatSession, request.session_id)
             if session_obj is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
+                # Serverless instances (e.g. Vercel /tmp SQLite) do not share container-local DB state;
+                # restore the session record on demand instead of failing with 404.
+                now = datetime.now(timezone.utc)
+                system_msg = next((m["content"] for m in sanitized_messages if m["role"] == "system"), "")
+                session_obj = ChatSession(
+                    id=request.session_id,
+                    title=sanitized_last_user[:60] + ("..." if len(sanitized_last_user) > 60 else ""),
+                    system_prompt=system_msg,
+                    preferred_model=request.preferred_model,
+                    routing_policy=request.routing_policy or "balanced",
+                    created_at=now,
+                    updated_at=now,
+                )
+                self.db.add(session_obj)
+                await self.db.flush()
 
         try:
             plan = self.router.analyze_prompt(

@@ -17,6 +17,9 @@ const BYOK_STORAGE_KEYS = {
   huggingface: { storage: "qchat_key_hf", header: "X-HF-Key", inputId: "key-hf" },
 };
 
+const LOCAL_SESSIONS_KEY = "qchat_sessions_mirror_v1";
+const REMEMBER_BYOK_KEY = "qchat_remember_byok";
+
 let cachedModels = [];
 let cachedTemplates = [];
 let activeSessionId = null;
@@ -24,23 +27,7 @@ let chatHistory = [];
 let chatAbortController = null;
 let codeBlockCounter = 0;
 let metricsRefreshTimer = null;
-
-function getStoredApiKey() {
-  return window.sessionStorage.getItem("qchat_api_key") || "";
-}
-
-function buildHeaders(includeJson = false) {
-  const headers = {};
-  if (includeJson) headers["Content-Type"] = "application/json";
-  const key = getStoredApiKey().trim();
-  if (key) headers["X-API-Key"] = key;
-
-  for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
-    const val = (window.sessionStorage.getItem(cfg.storage) || "").trim();
-    if (val) headers[cfg.header] = val;
-  }
-  return headers;
-}
+let gatewayEnv = { isServerless: false, databaseEphemeral: false };
 
 function clearElement(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
@@ -51,6 +38,155 @@ function setStatus(elementId, message, isError = false) {
   if (!el) return;
   el.textContent = message;
   el.classList.toggle("error", isError);
+}
+
+function safeStorageGet(store, key) {
+  try {
+    return store.getItem(key) || "";
+  } catch {
+    return "";
+  }
+}
+
+function safeStorageSet(store, key, val) {
+  try {
+    store.setItem(key, val);
+  } catch {
+    /* Storage disabled */
+  }
+}
+
+function safeStorageRemove(store, key) {
+  try {
+    store.removeItem(key);
+  } catch {
+    /* Storage disabled */
+  }
+}
+
+function shouldRememberByok() {
+  return safeStorageGet(window.localStorage, REMEMBER_BYOK_KEY) === "1";
+}
+
+function getByokValue(storageKey) {
+  if (shouldRememberByok()) {
+    return safeStorageGet(window.localStorage, storageKey) || safeStorageGet(window.sessionStorage, storageKey);
+  }
+  return safeStorageGet(window.sessionStorage, storageKey);
+}
+
+function setByokValue(storageKey, value) {
+  safeStorageSet(window.sessionStorage, storageKey, value);
+  if (shouldRememberByok()) {
+    safeStorageSet(window.localStorage, storageKey, value);
+  } else {
+    safeStorageRemove(window.localStorage, storageKey);
+  }
+}
+
+function getStoredApiKey() {
+  return safeStorageGet(window.sessionStorage, "qchat_api_key");
+}
+
+function buildHeaders(includeJson = false) {
+  const headers = {};
+  if (includeJson) headers["Content-Type"] = "application/json";
+  const key = getStoredApiKey().trim();
+  if (key) headers["X-API-Key"] = key;
+
+  for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
+    const val = getByokValue(cfg.storage).trim();
+    if (val) headers[cfg.header] = val;
+  }
+  return headers;
+}
+
+/* ============================
+ * COLOR SCHEME TOGGLE (Two-State Rule)
+ * ============================ */
+const systemSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+function getSystemScheme() {
+  return systemSchemeQuery.matches ? "dark" : "light";
+}
+
+function getRenderedScheme() {
+  const saved = safeStorageGet(window.localStorage, "qchat_color_scheme");
+  if (saved === "light" || saved === "dark") return saved;
+  return getSystemScheme();
+}
+
+function applyThemeMeta(contentValue) {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.setAttribute("content", contentValue);
+}
+
+function toggleColorScheme() {
+  const target = getRenderedScheme() === "dark" ? "light" : "dark";
+  if (target === getSystemScheme()) {
+    safeStorageRemove(window.localStorage, "qchat_color_scheme");
+    applyThemeMeta("light dark");
+  } else {
+    safeStorageSet(window.localStorage, "qchat_color_scheme", target);
+    applyThemeMeta(target);
+  }
+}
+
+window.addEventListener("storage", (e) => {
+  if (e.key === "qchat_color_scheme") {
+    const val = e.newValue === "light" || e.newValue === "dark" ? e.newValue : "light dark";
+    applyThemeMeta(val);
+  }
+});
+
+/* ============================
+ * CLIENT SESSION MIRROR (Serverless Resilience)
+ * ============================ */
+function readMirroredSessions() {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_SESSIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeMirroredSessions(map) {
+  try {
+    const entries = Object.values(map).sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
+    const trimmed = {};
+    for (const s of entries.slice(0, 15)) {
+      trimmed[s.id] = s;
+    }
+    window.localStorage.setItem(LOCAL_SESSIONS_KEY, JSON.stringify(trimmed));
+  } catch {
+    /* Ignore quota errors */
+  }
+}
+
+function syncMirroredSession(sessionObj) {
+  if (!sessionObj || !sessionObj.id) return;
+  const map = readMirroredSessions();
+  map[sessionObj.id] = {
+    id: sessionObj.id,
+    title: sessionObj.title || "New Chat",
+    system_prompt: sessionObj.system_prompt || "",
+    routing_policy: sessionObj.routing_policy || "balanced",
+    preferred_model: sessionObj.preferred_model || null,
+    messages: sessionObj.messages || [],
+    updated_at: sessionObj.updated_at || new Date().toISOString(),
+  };
+  writeMirroredSessions(map);
+}
+
+function deleteMirroredSession(sessionId) {
+  const map = readMirroredSessions();
+  if (map[sessionId]) {
+    delete map[sessionId];
+    writeMirroredSessions(map);
+  }
 }
 
 /* ============================
@@ -151,6 +287,7 @@ const tabPanels = new Map([
 ]);
 
 function activateTab(selectedBtn) {
+  if (!selectedBtn) return;
   for (const btn of tabButtons) {
     const isSelected = btn === selectedBtn;
     btn.setAttribute("aria-selected", String(isSelected));
@@ -193,6 +330,11 @@ async function checkHealth() {
   const statusEl = document.getElementById("health-status");
   const dot = document.getElementById("status-dot");
   const apiKeyBar = document.getElementById("api-key-bar");
+  const demoBtn = document.getElementById("demo-cta-btn");
+  const demoBanner = document.getElementById("chat-demo-banner");
+  const cloudNotice = document.getElementById("cloud-local-notice");
+  const localDetails = document.getElementById("local-scanner-details");
+
   try {
     const res = await fetch(`${API_ROOT}/health`);
     if (!res.ok) {
@@ -201,17 +343,31 @@ async function checkHealth() {
       return { auth_required: false };
     }
     const data = await res.json();
+    gatewayEnv = {
+      isServerless: Boolean(data.is_serverless),
+      databaseEphemeral: Boolean(data.database_ephemeral),
+    };
+
     const byokLive = Object.entries(BYOK_STORAGE_KEYS)
-      .filter(([, cfg]) => (window.sessionStorage.getItem(cfg.storage) || "").trim())
+      .filter(([, cfg]) => getByokValue(cfg.storage).trim())
       .map(([name]) => name);
     const live = Array.from(new Set([...(data.live_providers || []), ...byokLive]));
     const openCircuits = (data.open_circuits || []).length;
 
-    let label = live.length > 0 ? `Online (${live.join(", ")})` : "Online (Mock Mode)";
-    if (openCircuits > 0) label += ` · ${openCircuits} open circuit`;
+    let label = live.length > 0 ? `Live: ${live.join(", ")}` : "Demo Mode (Mock)";
+    if (openCircuits > 0) label += ` · ${openCircuits} open`;
     statusEl.textContent = label;
     dot.className = openCircuits > 0 ? "status-dot" : "status-dot healthy";
+
+    const isMockOnly = live.length === 0;
+    if (demoBtn) demoBtn.hidden = !isMockOnly;
+    if (demoBanner) demoBanner.hidden = !isMockOnly;
     if (apiKeyBar) apiKeyBar.hidden = !data.auth_required;
+    if (cloudNotice) cloudNotice.hidden = !gatewayEnv.isServerless;
+    if (localDetails && gatewayEnv.isServerless) {
+      localDetails.open = false;
+    }
+
     return data;
   } catch {
     statusEl.textContent = "Gateway unreachable";
@@ -417,6 +573,15 @@ function renderMessageContent(container, text) {
 /* ============================
  * TAB 1: CHAT STUDIO
  * ============================ */
+function clearChatBubbles() {
+  const thread = document.getElementById("chat-thread");
+  for (const el of Array.from(thread.querySelectorAll("article.chat-msg"))) {
+    el.remove();
+  }
+  const empty = document.getElementById("chat-empty");
+  if (empty) empty.hidden = false;
+}
+
 function appendChatBubble(role, content, metaText = "") {
   const thread = document.getElementById("chat-thread");
   const empty = document.getElementById("chat-empty");
@@ -432,7 +597,7 @@ function appendChatBubble(role, content, metaText = "") {
   roleLabel.textContent = role === "user" ? "You" : "Assistant";
 
   const metaEl = document.createElement("span");
-  metaEl.className = "mono";
+  metaEl.className = "mono num";
   metaEl.textContent = metaText;
 
   header.append(roleLabel, metaEl);
@@ -450,51 +615,74 @@ function appendChatBubble(role, content, metaText = "") {
 async function refreshSessionsList() {
   const list = document.getElementById("sessions-list");
   clearElement(list);
+
+  let serverSessions = [];
   try {
     const res = await fetch(`${API_BASE}/sessions`, { headers: buildHeaders(false) });
-    if (!res.ok) return;
-    const sessions = await res.json();
-
-    if (sessions.length === 0) {
-      const hint = document.createElement("p");
-      hint.className = "hint";
-      hint.textContent = "No saved sessions yet.";
-      list.appendChild(hint);
-      return;
-    }
-
-    for (const s of sessions) {
-      const row = document.createElement("div");
-      row.className = "session-item";
-
-      const selectBtn = document.createElement("button");
-      selectBtn.type = "button";
-      selectBtn.className = "session-select-btn";
-      if (s.id === activeSessionId) selectBtn.setAttribute("aria-current", "true");
-
-      const title = document.createElement("span");
-      title.className = "session-title";
-      title.textContent = s.title;
-
-      const meta = document.createElement("span");
-      meta.className = "session-meta";
-      meta.textContent = `${s.message_count} msgs · ${s.routing_policy}`;
-
-      selectBtn.append(title, meta);
-      selectBtn.addEventListener("click", () => loadSession(s.id));
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "session-delete-btn";
-      delBtn.setAttribute("aria-label", `Delete ${s.title}`);
-      delBtn.textContent = "×";
-      delBtn.addEventListener("click", () => deleteSession(s.id));
-
-      row.append(selectBtn, delBtn);
-      list.appendChild(row);
-    }
+    if (res.ok) serverSessions = await res.json();
   } catch {
-    // Non-fatal
+    // Fallback to client mirror
+  }
+
+  const mirrorMap = readMirroredSessions();
+  const mergedMap = new Map();
+  for (const s of serverSessions) {
+    mergedMap.set(s.id, s);
+  }
+  for (const ms of Object.values(mirrorMap)) {
+    if (!mergedMap.has(ms.id)) {
+      mergedMap.set(ms.id, {
+        id: ms.id,
+        title: ms.title,
+        routing_policy: ms.routing_policy,
+        preferred_model: ms.preferred_model,
+        message_count: (ms.messages || []).length,
+        updated_at: ms.updated_at || "",
+      });
+    }
+  }
+
+  const sessions = Array.from(mergedMap.values()).sort((a, b) =>
+    (b.updated_at || "").localeCompare(a.updated_at || ""),
+  );
+
+  if (sessions.length === 0) {
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = "No conversations yet.";
+    list.appendChild(hint);
+    return;
+  }
+
+  for (const s of sessions) {
+    const row = document.createElement("div");
+    row.className = "session-item";
+
+    const selectBtn = document.createElement("button");
+    selectBtn.type = "button";
+    selectBtn.className = "session-select-btn";
+    if (s.id === activeSessionId) selectBtn.setAttribute("aria-current", "true");
+
+    const title = document.createElement("span");
+    title.className = "session-title";
+    title.textContent = s.title;
+
+    const meta = document.createElement("span");
+    meta.className = "session-meta";
+    meta.textContent = `${s.message_count} msgs · ${s.routing_policy}`;
+
+    selectBtn.append(title, meta);
+    selectBtn.addEventListener("click", () => loadSession(s.id));
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "session-delete-btn";
+    delBtn.setAttribute("aria-label", `Delete ${s.title}`);
+    delBtn.textContent = "×";
+    delBtn.addEventListener("click", () => deleteSession(s.id));
+
+    row.append(selectBtn, delBtn);
+    list.appendChild(row);
   }
 }
 
@@ -517,41 +705,40 @@ async function createSessionIfNeeded() {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   activeSessionId = data.id;
+  syncMirroredSession(data);
   return activeSessionId;
 }
 
 async function loadSession(sessionId) {
   try {
+    let sess = null;
     const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`, {
       headers: buildHeaders(false),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const sess = await res.json();
+    if (res.ok) {
+      sess = await res.json();
+      syncMirroredSession(sess);
+    } else {
+      const mirror = readMirroredSessions()[sessionId];
+      if (!mirror) throw new Error(`HTTP ${res.status}`);
+      sess = mirror;
+    }
 
     activeSessionId = sess.id;
     document.getElementById("chat-system-prompt").value = sess.system_prompt || "";
     document.getElementById("chat-policy").value = sess.routing_policy || "balanced";
     document.getElementById("chat-model").value = sess.preferred_model || "";
 
-    const thread = document.getElementById("chat-thread");
-    clearElement(thread);
-    const empty = document.createElement("div");
-    empty.id = "chat-empty";
-    empty.className = "empty-state";
-    empty.hidden = sess.messages.length > 0;
-    const p = document.createElement("p");
-    p.textContent = "No messages in this session yet.";
-    empty.appendChild(p);
-    thread.appendChild(empty);
-
+    clearChatBubbles();
     chatHistory = [];
-    for (const m of sess.messages) {
+    for (const m of sess.messages || []) {
       chatHistory.push({ role: m.role, content: m.content });
       const meta = m.model_used
-        ? `${m.model_used} · ${m.latency_ms.toFixed(0)}ms · $${m.cost_estimate.toFixed(6)}`
-        : "";
+        ? `${m.model_used} · ${(m.latency_ms || 0).toFixed(0)}ms · $${(m.cost_estimate || 0).toFixed(6)}`
+        : m.meta || "";
       appendChatBubble(m.role, m.content, meta);
     }
+    setStatus("chat-status", "");
     refreshSessionsList();
   } catch (err) {
     setStatus("chat-status", `Could not load session: ${err.message}`, true);
@@ -559,32 +746,49 @@ async function loadSession(sessionId) {
 }
 
 async function deleteSession(sessionId) {
+  deleteMirroredSession(sessionId);
   try {
     await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
       headers: buildHeaders(false),
     });
-    if (activeSessionId === sessionId) resetChatUI();
-    refreshSessionsList();
-  } catch (err) {
-    setStatus("chat-status", `Delete failed: ${err.message}`, true);
+  } catch {
+    // Non-fatal if already gone from ephemeral server
   }
+  if (activeSessionId === sessionId) resetChatUI();
+  refreshSessionsList();
 }
 
 function resetChatUI() {
   activeSessionId = null;
   chatHistory = [];
-  const thread = document.getElementById("chat-thread");
-  clearElement(thread);
-  const empty = document.createElement("div");
-  empty.id = "chat-empty";
-  empty.className = "empty-state";
-  const p = document.createElement("p");
-  p.textContent =
-    "Start a multi-turn conversation across Google Gemini, Groq, OpenRouter, Hugging Face, or your locally downloaded models.";
-  empty.appendChild(p);
-  thread.appendChild(empty);
+  clearChatBubbles();
   setStatus("chat-status", "");
+}
+
+function persistLocalTurnSnapshot(titleFallback, sysPrompt, policy, pref, assistantMetaObj) {
+  if (!activeSessionId) return;
+  const mirror = readMirroredSessions()[activeSessionId] || {
+    id: activeSessionId,
+    title: titleFallback.slice(0, 60) + (titleFallback.length > 60 ? "..." : ""),
+    system_prompt: sysPrompt,
+    routing_policy: policy,
+    preferred_model: pref,
+    messages: [],
+  };
+  if (!mirror.title || mirror.title === "New Chat") {
+    mirror.title = titleFallback.slice(0, 60) + (titleFallback.length > 60 ? "..." : "");
+  }
+  mirror.system_prompt = sysPrompt;
+  mirror.routing_policy = policy;
+  mirror.preferred_model = pref;
+  mirror.messages = chatHistory.map((m, idx) =>
+    idx === chatHistory.length - 1 && m.role === "assistant" && assistantMetaObj
+      ? { ...m, ...assistantMetaObj }
+      : m,
+  );
+  mirror.updated_at = new Date().toISOString();
+  syncMirroredSession(mirror);
 }
 
 async function handleChatSubmit(e) {
@@ -610,9 +814,12 @@ async function handleChatSubmit(e) {
   setStatus("chat-status", stream ? "Streaming response..." : "Routing request...");
 
   let pushedUserTurn = false;
+  let userBubbleRef = null;
+  let assistantBubbleRef = null;
+
   try {
     const sessionId = await createSessionIfNeeded();
-    appendChatBubble("user", text);
+    userBubbleRef = appendChatBubble("user", text);
     chatHistory.push({ role: "user", content: text });
     pushedUserTurn = true;
     input.value = "";
@@ -647,6 +854,11 @@ async function handleChatSubmit(e) {
         assistantText,
         `${data.selected_model} · ${data.latency_ms.toFixed(0)}ms · $${data.estimated_cost.toFixed(6)}`,
       );
+      persistLocalTurnSnapshot(text, sysPrompt, policy, preferredModel, {
+        model_used: data.selected_model,
+        latency_ms: data.latency_ms,
+        cost_estimate: data.estimated_cost,
+      });
       setStatus("chat-status", `Completed via ${data.selected_model}.`);
     } else {
       chatAbortController = new AbortController();
@@ -661,30 +873,32 @@ async function handleChatSubmit(e) {
         throw new Error(err.detail || `HTTP ${res.status}`);
       }
 
-      const { body: msgBody, metaEl } = appendChatBubble("assistant", "", "connecting...");
+      assistantBubbleRef = appendChatBubble("assistant", "", "connecting...");
+      const { body: msgBody, metaEl } = assistantBubbleRef;
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       let accumulated = "";
       let selectedModel = "";
+      let doneMeta = null;
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        const frames = buffer.split("\n\n");
+        const frames = buffer.split(/\r?\n\r?\n/);
         buffer = frames.pop() || "";
 
         for (const frame of frames) {
           let eventType = "message";
-          let dataLine = "";
-          for (const line of frame.split("\n")) {
+          const dataLines = [];
+          for (const line of frame.split(/\r?\n/)) {
             if (line.startsWith("event:")) eventType = line.slice(6).trim();
-            else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
           }
-          if (!dataLine) continue;
-          const parsed = JSON.parse(dataLine);
+          if (dataLines.length === 0) continue;
+          const parsed = JSON.parse(dataLines.join("\n"));
 
           if (eventType === "meta") {
             selectedModel = parsed.selected_model;
@@ -698,6 +912,7 @@ async function handleChatSubmit(e) {
             const thread = document.getElementById("chat-thread");
             thread.scrollTop = thread.scrollHeight;
           } else if (eventType === "done") {
+            doneMeta = parsed;
             metaEl.textContent = `${selectedModel} · ${parsed.latency_ms.toFixed(0)}ms · ${parsed.tokens_per_second} tok/s · $${parsed.estimated_cost.toFixed(6)}`;
             setStatus("chat-status", `Streamed via ${selectedModel}.`);
           } else if (eventType === "error") {
@@ -705,7 +920,14 @@ async function handleChatSubmit(e) {
           }
         }
       }
-      if (accumulated) chatHistory.push({ role: "assistant", content: accumulated });
+      if (accumulated) {
+        chatHistory.push({ role: "assistant", content: accumulated });
+        persistLocalTurnSnapshot(text, sysPrompt, policy, preferredModel, {
+          model_used: selectedModel,
+          latency_ms: doneMeta?.latency_ms || 0,
+          cost_estimate: doneMeta?.estimated_cost || 0,
+        });
+      }
     }
 
     refreshSessionsList();
@@ -714,8 +936,16 @@ async function handleChatSubmit(e) {
     if (err.name === "AbortError") {
       setStatus("chat-status", "Generation stopped.");
     } else {
+      if (assistantBubbleRef && !assistantBubbleRef.body.textContent.trim()) {
+        assistantBubbleRef.bubble.remove();
+      }
       if (pushedUserTurn && chatHistory.length && chatHistory[chatHistory.length - 1].role === "user") {
         chatHistory.pop();
+        userBubbleRef?.bubble.remove();
+        if (chatHistory.length === 0) {
+          const empty = document.getElementById("chat-empty");
+          if (empty) empty.hidden = false;
+        }
         input.value = text;
       }
       setStatus("chat-status", `Chat failed: ${err.message}`, true);
@@ -746,7 +976,7 @@ function renderScoreBreakdown(scores) {
     title.textContent = `${c.selected ? "★ " : ""}${c.model_id}`;
 
     const scoreBadge = document.createElement("span");
-    scoreBadge.className = "mono";
+    scoreBadge.className = "mono num";
     scoreBadge.textContent = `Total: ${c.total_score.toFixed(3)} · ${c.circuit_state.toUpperCase()}`;
 
     top.append(title, scoreBadge);
@@ -758,7 +988,7 @@ function renderScoreBreakdown(scores) {
     progress.setAttribute("aria-label", `${c.model_id} routing score ${c.total_score.toFixed(3)}`);
 
     const sub = document.createElement("div");
-    sub.className = "score-sub";
+    sub.className = "score-sub num";
     sub.textContent = `${c.provider} (${c.tier}) · Cap ${c.capability_score.toFixed(2)} · Speed ${c.speed_score.toFixed(2)} · Cost ${c.cost_score.toFixed(2)}`;
 
     row.append(top, progress, sub);
@@ -837,7 +1067,7 @@ async function handleAnalyzeSubmit(e) {
     document.getElementById("res-cost").textContent = `$${data.estimated_cost.toFixed(6)}`;
     document.getElementById("res-tokens").textContent = `${data.prompt_tokens} / ${data.completion_tokens}`;
 
-    let modeLabel = data.is_mock ? "Mock" : "Live";
+    let modeLabel = data.is_mock ? "Mock Demo" : "Live";
     if (data.cache_hit) {
       const sim = data.cache_type === "semantic" ? ` (${(data.cache_similarity * 100).toFixed(0)}%)` : "";
       modeLabel = `${data.cache_type.toUpperCase()} CACHE${sim}`;
@@ -863,7 +1093,7 @@ async function handleAnalyzeSubmit(e) {
     }
 
     contentEl.hidden = false;
-    setStatus("form-status", `Executed via ${data.selected_model}.`);
+    setStatus("form-status", `Executed via ${data.selected_model}.`, data.status !== "success");
     checkHealth();
   } catch (err) {
     emptyEl.hidden = false;
@@ -937,7 +1167,7 @@ async function handleArenaRun() {
       modelName.textContent = r.model_id;
 
       const stats = document.createElement("span");
-      stats.className = "badge";
+      stats.className = "badge num";
       stats.textContent = `${r.latency_ms.toFixed(1)} ms · ${r.tokens_per_second} tok/s · $${r.estimated_cost.toFixed(6)}`;
 
       top.append(modelName, stats);
@@ -1019,8 +1249,9 @@ async function loadProvidersStatus() {
       title.textContent = p.provider.toUpperCase();
 
       const badge = document.createElement("span");
-      badge.className = `badge ${p.active ? "ok" : ""}`;
-      badge.textContent = p.active ? "ACTIVE" : "MOCK / IDLE";
+      const isCloudLocalDisabled = p.provider === "local" && gatewayEnv.isServerless && !p.active;
+      badge.className = `badge ${p.active ? "ok" : isCloudLocalDisabled ? "warn" : ""}`;
+      badge.textContent = p.active ? "ACTIVE" : isCloudLocalDisabled ? "LOCALHOST ONLY" : "MOCK / DEMO";
 
       top.append(title, badge);
 
@@ -1033,6 +1264,40 @@ async function loadProvidersStatus() {
     }
   } catch (err) {
     setStatus("providers-status", `Failed to load providers: ${err.message}`, true);
+  }
+}
+
+async function handleTestProviderKey(providerName, buttonEl) {
+  const cfg = BYOK_STORAGE_KEYS[providerName];
+  if (cfg) {
+    const inp = document.getElementById(cfg.inputId);
+    if (inp) setByokValue(cfg.storage, inp.value.trim());
+  }
+
+  buttonEl.disabled = true;
+  const orig = buttonEl.textContent;
+  buttonEl.textContent = "...";
+  setStatus("providers-status", `Verifying ${providerName.toUpperCase()} key...`);
+
+  try {
+    const res = await fetch(`${API_BASE}/models/providers/test`, {
+      method: "POST",
+      headers: buildHeaders(true),
+      body: JSON.stringify({ provider: providerName }),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.detail || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    setStatus("providers-status", data.message, !data.ok);
+    await checkHealth();
+    await loadProvidersStatus();
+  } catch (err) {
+    setStatus("providers-status", `Key test failed: ${err.message}`, true);
+  } finally {
+    buttonEl.disabled = false;
+    buttonEl.textContent = orig;
   }
 }
 
@@ -1062,7 +1327,9 @@ async function handleScanLocalModels(e) {
     if (data.discovered_count === 0) {
       const msg = document.createElement("p");
       msg.className = "hint";
-      msg.textContent = "No running local model servers found on Ollama (11434) or LM Studio (1234). Start one and re-scan.";
+      msg.textContent = gatewayEnv.isServerless
+        ? "0 models found — cloud Vercel containers cannot access localhost on your computer. Run QChat locally via start.bat for Ollama/LM Studio."
+        : "No running local model servers found on Ollama (11434) or LM Studio (1234). Start one and re-scan.";
       list.appendChild(msg);
       setStatus("providers-status", "Scan completed: 0 local models found.");
     } else {
@@ -1135,13 +1402,13 @@ async function handleCreateCustomModel(e) {
 }
 
 /* ============================
- * TAB 4: OBSERVABILITY & SVG CHART
+ * TAB 4: OBSERVABILITY & TELEMETRY
  * ============================ */
 function createOverviewCard(label, valueText) {
   const card = document.createElement("div");
   card.className = "overview-card";
   const value = document.createElement("div");
-  value.className = "overview-value";
+  value.className = "overview-value num";
   value.textContent = valueText;
   const lbl = document.createElement("div");
   lbl.className = "overview-label";
@@ -1157,52 +1424,34 @@ function renderLatencyChart(perModelStats) {
   if (entries.length === 0) {
     const msg = document.createElement("p");
     msg.className = "hint";
-    msg.textContent = "Run requests to populate per-model latency chart.";
+    msg.textContent = "Run requests to populate per-model latency bars.";
     wrap.appendChild(msg);
     return;
   }
 
   const maxLat = Math.max(...entries.map(([, s]) => s.avg_latency_ms || 1), 1);
-  const rowHeight = 36;
-  const width = 760;
-  const height = entries.length * rowHeight + 20;
-  const labelWidth = 240;
-  const barMaxWidth = 400;
 
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  svg.setAttribute("class", "chart-svg");
-  svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", "Average latency per model bar chart");
+  for (const [modelId, stat] of entries) {
+    const row = document.createElement("div");
+    row.className = "latency-bar-row";
 
-  entries.forEach(([modelId, stat], idx) => {
-    const y = 12 + idx * rowHeight;
-    const barW = Math.max(8, Math.round((stat.avg_latency_ms / maxLat) * barMaxWidth));
+    const name = document.createElement("span");
+    name.className = "mono";
+    name.textContent = modelId.split("/").pop();
 
-    const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
-    label.setAttribute("x", "4");
-    label.setAttribute("y", String(y + 18));
-    label.setAttribute("class", "chart-label");
-    label.textContent = modelId.split("/").pop().slice(0, 28);
+    const progress = document.createElement("progress");
+    progress.className = "score-progress";
+    progress.max = 100;
+    progress.value = Math.max(4, Math.round((stat.avg_latency_ms / maxLat) * 100));
+    progress.setAttribute("aria-label", `${modelId} avg latency ${stat.avg_latency_ms.toFixed(0)} ms`);
 
-    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-    rect.setAttribute("x", String(labelWidth));
-    rect.setAttribute("y", String(y + 4));
-    rect.setAttribute("width", String(barW));
-    rect.setAttribute("height", "20");
-    rect.setAttribute("rx", "5");
-    rect.setAttribute("class", "chart-bar");
-
-    const val = document.createElementNS("http://www.w3.org/2000/svg", "text");
-    val.setAttribute("x", String(labelWidth + barW + 10));
-    val.setAttribute("y", String(y + 18));
-    val.setAttribute("class", "chart-value");
+    const val = document.createElement("span");
+    val.className = "mono num";
     val.textContent = `${stat.avg_latency_ms.toFixed(0)} ms (${stat.requests} req)`;
 
-    svg.append(label, rect, val);
-  });
-
-  wrap.appendChild(svg);
+    row.append(name, progress, val);
+    wrap.appendChild(row);
+  }
 }
 
 async function loadMetrics() {
@@ -1266,7 +1515,7 @@ async function loadMetrics() {
       row.append(name, badge);
 
       const meta = document.createElement("span");
-      meta.className = "hint";
+      meta.className = "hint num";
       meta.textContent = `Failures: ${cs.failure_count}`;
 
       card.append(row, meta);
@@ -1289,7 +1538,7 @@ async function loadMetrics() {
         title.textContent = modelId;
 
         const r1 = document.createElement("div");
-        r1.className = "stat-row";
+        r1.className = "stat-row num";
         const r1k = document.createElement("span");
         r1k.textContent = "Requests";
         const r1v = document.createElement("strong");
@@ -1297,7 +1546,7 @@ async function loadMetrics() {
         r1.append(r1k, r1v);
 
         const r2 = document.createElement("div");
-        r2.className = "stat-row";
+        r2.className = "stat-row num";
         const r2k = document.createElement("span");
         r2k.textContent = "Avg Latency / Speed";
         const r2v = document.createElement("strong");
@@ -1305,7 +1554,7 @@ async function loadMetrics() {
         r2.append(r2k, r2v);
 
         const r3 = document.createElement("div");
-        r3.className = "stat-row";
+        r3.className = "stat-row num";
         const r3k = document.createElement("span");
         r3k.textContent = "Total Cost";
         const r3v = document.createElement("strong");
@@ -1342,7 +1591,7 @@ async function loadMetrics() {
       ];
       cells.forEach((val, idx) => {
         const td = document.createElement("td");
-        if (idx === 0 || idx === 4) td.className = "mono";
+        if (idx === 0 || idx === 3 || idx === 4) td.className = "mono num";
         td.textContent = val;
         tr.appendChild(td);
       });
@@ -1350,6 +1599,18 @@ async function loadMetrics() {
     }
   } catch (err) {
     setStatus("metrics-status", `Failed to load metrics: ${err.message}`, true);
+  }
+}
+
+async function loadPrometheusPreview() {
+  const pre = document.getElementById("prom-preview-text");
+  pre.textContent = "Fetching /metrics...";
+  try {
+    const res = await fetch(`${API_ROOT}/metrics`, { headers: buildHeaders(false) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    pre.textContent = await res.text();
+  } catch (err) {
+    pre.textContent = `Could not load /metrics: ${err.message}`;
   }
 }
 
@@ -1431,7 +1692,7 @@ function renderModelsGrid() {
     const circuitBadge = document.createElement("span");
     const cCls = m.circuit_state === "closed" ? "ok" : m.circuit_state === "open" ? "err" : "warn";
     circuitBadge.className = `badge ${cCls}`;
-    circuitBadge.textContent = `CIRCUIT ${m.circuit_state.toUpperCase()}`;
+    circuitBadge.textContent = m.circuit_state.toUpperCase();
 
     badgeRow.append(tierBadge, circuitBadge);
 
@@ -1452,10 +1713,23 @@ function renderModelsGrid() {
     if (m.is_local_discovered) caps.push("Local Auto-Discovered");
 
     const meta = document.createElement("p");
+    meta.className = "num";
     meta.textContent = `Max: ${m.max_tokens.toLocaleString()} · $${m.cost_per_1k_tokens.toFixed(5)}/1K · ~${m.avg_latency_ms}ms${caps.length ? ` · ${caps.join(", ")}` : ""}`;
 
     const actions = document.createElement("div");
     actions.className = "form-actions";
+
+    const useChatBtn = document.createElement("button");
+    useChatBtn.type = "button";
+    useChatBtn.className = "btn-secondary btn-compact";
+    useChatBtn.textContent = "Use in Chat";
+    useChatBtn.addEventListener("click", () => {
+      document.getElementById("chat-model").value = m.id;
+      activateTab(document.getElementById("tab-btn-chat"));
+      setStatus("chat-status", `Selected model: ${m.display_name}`);
+      document.getElementById("chat-input").focus();
+    });
+    actions.appendChild(useChatBtn);
 
     const testBtn = document.createElement("button");
     testBtn.type = "button";
@@ -1464,6 +1738,7 @@ function renderModelsGrid() {
     testBtn.addEventListener("click", () => {
       document.getElementById("preferred-model").value = m.id;
       activateTab(document.getElementById("tab-btn-lab"));
+      setStatus("form-status", `Model override set to ${m.display_name}`);
       document.getElementById("prompt-input").focus();
     });
     actions.appendChild(testBtn);
@@ -1474,12 +1749,17 @@ function renderModelsGrid() {
       delBtn.className = "btn-secondary btn-compact";
       delBtn.textContent = "Remove";
       delBtn.addEventListener("click", async () => {
-        await fetch(`${API_BASE}/models/custom/${encodeURIComponent(m.id)}`, {
-          method: "DELETE",
-          headers: buildHeaders(false),
-        });
-        await loadModels();
-        await populateModelSelects();
+        try {
+          const res = await fetch(`${API_BASE}/models/custom/${encodeURIComponent(m.id)}`, {
+            method: "DELETE",
+            headers: buildHeaders(false),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          await loadModels();
+          await populateModelSelects();
+        } catch (err) {
+          setStatus("models-status", `Failed to remove model: ${err.message}`, true);
+        }
       });
       actions.appendChild(delBtn);
     }
@@ -1493,7 +1773,7 @@ async function loadModels() {
   setStatus("models-status", "Loading models...");
   try {
     await fetchModels();
-    setStatus("models-status", "");
+    setStatus("models-status", `Showing ${cachedModels.length} registered models.`);
     renderModelsGrid();
   } catch (err) {
     setStatus("models-status", `Failed to load models: ${err.message}`, true);
@@ -1504,11 +1784,33 @@ async function loadModels() {
  * INIT
  * ============================ */
 document.addEventListener("DOMContentLoaded", () => {
+  // Theme switcher & Demo CTA
+  document.getElementById("theme-toggle-btn")?.addEventListener("click", toggleColorScheme);
+  document.getElementById("demo-cta-btn")?.addEventListener("click", () => {
+    activateTab(document.getElementById("tab-btn-providers"));
+  });
+  document.getElementById("hero-connect-keys-btn")?.addEventListener("click", () => {
+    activateTab(document.getElementById("tab-btn-providers"));
+  });
+
+  // Starter prompt chips in empty Chat Studio
+  document.querySelectorAll(".starter-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const prompt = chip.dataset.starter;
+      const input = document.getElementById("chat-input");
+      if (prompt && input) {
+        input.value = prompt;
+        document.getElementById("chat-form").requestSubmit();
+      }
+    });
+  });
+
+  // Gateway API Key bar
   const apiKeyInput = document.getElementById("api-key-input");
   if (apiKeyInput) {
     apiKeyInput.value = getStoredApiKey();
     apiKeyInput.addEventListener("input", () => {
-      window.sessionStorage.setItem("qchat_api_key", apiKeyInput.value);
+      safeStorageSet(window.sessionStorage, "qchat_api_key", apiKeyInput.value);
     });
     apiKeyInput.addEventListener("change", () => {
       populateModelSelects();
@@ -1517,30 +1819,58 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Hydrate BYOK fields & bind form
+  // Hydrate BYOK fields, remember toggle & Test Key buttons
+  const rememberToggle = document.getElementById("byok-remember-toggle");
+  if (rememberToggle) {
+    rememberToggle.checked = shouldRememberByok();
+    rememberToggle.addEventListener("change", () => {
+      if (rememberToggle.checked) {
+        safeStorageSet(window.localStorage, REMEMBER_BYOK_KEY, "1");
+      } else {
+        safeStorageRemove(window.localStorage, REMEMBER_BYOK_KEY);
+      }
+      for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
+        const el = document.getElementById(cfg.inputId);
+        if (el) setByokValue(cfg.storage, el.value.trim());
+      }
+    });
+  }
+
   for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
     const el = document.getElementById(cfg.inputId);
-    if (el) el.value = window.sessionStorage.getItem(cfg.storage) || "";
+    if (el) el.value = getByokValue(cfg.storage);
   }
+
   document.getElementById("byok-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
       const el = document.getElementById(cfg.inputId);
-      if (el) window.sessionStorage.setItem(cfg.storage, el.value.trim());
+      if (el) setByokValue(cfg.storage, el.value.trim());
     }
-    setStatus("providers-status", "Session API keys saved.");
+    setStatus(
+      "providers-status",
+      shouldRememberByok()
+        ? "API keys saved in browser localStorage."
+        : "API keys saved for this browser session.",
+    );
     await checkHealth();
     await loadProvidersStatus();
   });
+
   document.getElementById("clear-byok-btn").addEventListener("click", async () => {
     for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
-      window.sessionStorage.removeItem(cfg.storage);
+      safeStorageRemove(window.sessionStorage, cfg.storage);
+      safeStorageRemove(window.localStorage, cfg.storage);
       const el = document.getElementById(cfg.inputId);
       if (el) el.value = "";
     }
-    setStatus("providers-status", "Session API keys cleared.");
+    setStatus("providers-status", "All saved API keys cleared.");
     await checkHealth();
     await loadProvidersStatus();
+  });
+
+  document.querySelectorAll(".test-key-btn").forEach((btn) => {
+    btn.addEventListener("click", () => handleTestProviderKey(btn.dataset.provider, btn));
   });
 
   // Local discovery & custom model forms
@@ -1610,6 +1940,12 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("export-csv-btn").addEventListener("click", () => downloadExport("csv"));
   document.getElementById("export-json-btn").addEventListener("click", () => downloadExport("json"));
   document.getElementById("reset-circuits-btn").addEventListener("click", resetCircuits);
+  document.getElementById("load-prom-btn").addEventListener("click", loadPrometheusPreview);
+  document.getElementById("prom-preview-details").addEventListener("toggle", (e) => {
+    if (e.target.open && !document.getElementById("prom-preview-text").textContent.trim()) {
+      loadPrometheusPreview();
+    }
+  });
   document.getElementById("auto-refresh-toggle").addEventListener("change", (e) => {
     if (metricsRefreshTimer) {
       clearInterval(metricsRefreshTimer);

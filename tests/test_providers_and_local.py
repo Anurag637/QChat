@@ -186,3 +186,43 @@ def test_custom_model_registration_local_execution_and_routing(client):
     # Delete custom model
     del_res = client.delete("/api/v1/models/custom/local/llama3.2:latest")
     assert del_res.status_code == 204
+
+
+def test_provider_key_verification_and_error_extraction(make_client):
+    client = make_client()
+
+    # Unconfigured provider reports ok=False
+    missing = client.post("/api/v1/models/providers/test", json={"provider": "google"})
+    assert missing.status_code == 200
+    assert missing.json()["ok"] is False
+
+    def google_check_handler(request: httpx.Request) -> httpx.Response:
+        token = request.headers.get("Authorization", "")
+        if token == "Bearer valid-google-key":
+            return httpx.Response(200, json={"data": [{"id": "gemini-3.8-flash"}]})
+        return httpx.Response(401, json={"error": {"message": "API key not valid. Please pass a valid key."}})
+
+    client.app.state.providers["google"] = OpenAICompatibleProvider(
+        provider_name="Google",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        api_key=None,
+        env_var_name="GOOGLE_API_KEY",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(google_check_handler)),
+    )
+
+    bad = client.post(
+        "/api/v1/models/providers/test",
+        headers={"X-Google-Key": "bad-key"},
+        json={"provider": "google"},
+    )
+    assert bad.status_code == 200
+    assert bad.json()["ok"] is False
+    assert "API key not valid" in bad.json()["message"]
+
+    good = client.post(
+        "/api/v1/models/providers/test",
+        headers={"X-Google-Key": "valid-google-key"},
+        json={"provider": "google"},
+    )
+    assert good.status_code == 200
+    assert good.json()["ok"] is True

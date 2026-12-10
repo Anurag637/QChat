@@ -178,13 +178,13 @@ def test_live_provider_exact_semantic_caching_and_shadow_mode(make_client):
         json={
             "prompt": "Compare Python async frameworks",
             "shadow_mode": True,
-            "shadow_model": "microsoft/phi-2",
+            "shadow_model": "meta-llama/Llama-3.1-8B-Instruct",
         },
     )
     assert shadow_res.status_code == 200
     shadow_data = shadow_res.json()
     assert shadow_data["shadow_comparison"] is not None
-    assert shadow_data["shadow_comparison"]["model_id"] == "microsoft/phi-2"
+    assert shadow_data["shadow_comparison"]["model_id"] == "meta-llama/Llama-3.1-8B-Instruct"
 
 
 def test_arena_benchmark_and_templates_crud(client):
@@ -192,7 +192,7 @@ def test_arena_benchmark_and_templates_crud(client):
         "/api/v1/routing/arena",
         json={
             "prompt": "Give a one-line Python list comprehension example.",
-            "models": ["groq/llama-3.1-8b-instant", "microsoft/phi-2"],
+            "models": ["groq/llama-3.1-8b-instant", "meta-llama/Llama-3.1-8B-Instruct"],
         },
     )
     assert arena.status_code == 200
@@ -390,6 +390,29 @@ def test_chat_sessions_and_streaming_sse(client):
 
     deleted = client.delete(f"/api/v1/sessions/{session_id}")
     assert deleted.status_code == 204
+
+
+def test_serverless_cold_session_recovery_and_health_flags(make_client):
+    client = make_client(VERCEL="1")
+    health = client.get("/health").json()
+    assert health["is_serverless"] is True
+    assert health["database_ephemeral"] is True
+
+    # Simulate sending a message with a session_id generated on a different serverless container
+    recovered = client.post(
+        "/api/v1/chat/completions",
+        json={
+            "session_id": "cross-instance-1234",
+            "routing_policy": "balanced",
+            "messages": [{"role": "user", "content": "Hello across containers"}],
+            "stream": False,
+        },
+    )
+    assert recovered.status_code == 200
+    assert recovered.json()["session_id"] == "cross-instance-1234"
+    detail = client.get("/api/v1/sessions/cross-instance-1234")
+    assert detail.status_code == 200
+    assert len(detail.json()["messages"]) == 2
 
 
 def test_rate_limit_enforced_with_429(make_client):

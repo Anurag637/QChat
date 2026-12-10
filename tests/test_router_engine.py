@@ -40,16 +40,16 @@ def test_preferred_model_override_and_open_circuit_guard():
 
     plan = router.analyze_prompt(
         "Hello world",
-        preferred_model="mistralai/Mistral-7B-Instruct-v0.2",
+        preferred_model="mistralai/Mistral-7B-Instruct-v0.3",
     )
-    assert plan.selected_model.id == "mistralai/Mistral-7B-Instruct-v0.2"
+    assert plan.selected_model.id == "mistralai/Mistral-7B-Instruct-v0.3"
     assert plan.strategy_used.startswith("manual_override")
 
-    circuits.get("mistralai/Mistral-7B-Instruct-v0.2").record_failure()
+    circuits.get("mistralai/Mistral-7B-Instruct-v0.3").record_failure()
     with pytest.raises(ConnectionAbortedError):
         router.analyze_prompt(
             "Hello world",
-            preferred_model="mistralai/Mistral-7B-Instruct-v0.2",
+            preferred_model="mistralai/Mistral-7B-Instruct-v0.3",
         )
 
 

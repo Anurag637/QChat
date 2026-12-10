@@ -15,6 +15,8 @@ from backend.app.schemas.model import (
     LocalDiscoverResponse,
     ModelInfo,
     ProviderStatusItem,
+    ProviderTestRequest,
+    ProviderTestResponse,
 )
 from backend.app.services.model_service import CustomModelService
 
@@ -130,3 +132,19 @@ async def delete_custom_model(
 ) -> None:
     """Delete a user-registered custom model."""
     await CustomModelService(db).delete_custom_model(model_id)
+
+
+@router.post("/providers/test", response_model=ProviderTestResponse)
+async def test_provider_credentials(
+    payload: ProviderTestRequest,
+    request: Request,
+    _: str | None = Depends(require_api_key),
+) -> ProviderTestResponse:
+    """Verify server or BYOK credentials for a cloud provider against its official endpoint."""
+    providers = get_providers(request)
+    provider = providers.get(payload.provider)
+    if provider is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Provider not found.")
+    byok = extract_provider_keys(request)
+    ok, msg = await provider.check_credentials(api_key_override=byok.get(payload.provider))
+    return ProviderTestResponse(provider=payload.provider, ok=ok, message=msg)

@@ -95,12 +95,13 @@ class OpenAICompatibleProvider:
                 is_mock=False,
             )
         except httpx.HTTPStatusError as exc:
+            detail = self._extract_error_detail(exc.response.status_code, exc.response.text)
             logger.error("%s HTTP %s: %s", self.provider_name, exc.response.status_code, exc.response.text[:300])
             return ProviderResult(
                 status="error",
                 text="",
                 prompt_tokens=max(1, len(prompt_text) // 4),
-                error=f"{self.provider_name} API error ({exc.response.status_code})",
+                error=detail,
             )
         except Exception as exc:
             logger.error("%s connection error: %s", self.provider_name, exc)
@@ -168,11 +169,13 @@ class OpenAICompatibleProvider:
             async with self._client.stream("POST", url, headers=headers, json=payload) as response:
                 if response.status_code >= 400:
                     body = await response.aread()
-                    logger.error("%s stream HTTP %s: %s", self.provider_name, response.status_code, body[:300])
+                    body_text = body.decode("utf-8", errors="ignore")
+                    detail = self._extract_error_detail(response.status_code, body_text)
+                    logger.error("%s stream HTTP %s: %s", self.provider_name, response.status_code, body_text[:300])
                     yield StreamChunk(
                         done=True,
                         prompt_tokens=prompt_tokens,
-                        error=f"{self.provider_name} API error ({response.status_code})",
+                        error=detail,
                     )
                     return
 
@@ -234,6 +237,55 @@ class OpenAICompatibleProvider:
             completion_tokens=max(1, len(text) // 4),
             is_mock=True,
         )
+
+    async def check_credentials(self, api_key_override: Optional[str] = None) -> tuple[bool, str]:
+        """Verify whether the configured or BYOK API key is accepted by the provider."""
+        active_key = (api_key_override or self.api_key or "").strip() or None
+        if not active_key:
+            return False, f"No API key provided ({self.env_var_name} unset)."
+
+        verify_url = (
+            "https://huggingface.co/api/whoami-v2"
+            if self.provider_name == "HuggingFace" and "huggingface.co" in self.base_url
+            else f"{self.base_url}/models"
+        )
+        headers = {"Authorization": f"Bearer {active_key}", **self.extra_headers}
+        try:
+            res = await self._client.get(verify_url, headers=headers)
+            if res.status_code < 400:
+                return True, f"{self.provider_name} API key verified."
+            return False, self._extract_error_detail(res.status_code, res.text)
+        except Exception as exc:
+            return False, f"{self.provider_name} connection error: {exc}"
+
+    def _extract_error_detail(self, status_code: int, body_text: str) -> str:
+        """Extract a concise, safe upstream error reason for troubleshooting."""
+        reason = ""
+        try:
+            parsed = json.loads(body_text)
+            if isinstance(parsed, dict):
+                err_obj = parsed.get("error")
+                if isinstance(err_obj, dict):
+                    reason = str(err_obj.get("message") or err_obj.get("status") or "")
+                elif isinstance(err_obj, str):
+                    reason = err_obj
+                elif parsed.get("message"):
+                    reason = str(parsed.get("message"))
+                elif parsed.get("detail"):
+                    reason = str(parsed.get("detail"))
+            elif isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                err_obj = parsed[0].get("error")
+                if isinstance(err_obj, dict):
+                    reason = str(err_obj.get("message") or "")
+        except Exception:
+            reason = ""
+
+        if not reason:
+            reason = " ".join((body_text or "").split())
+        reason = reason.strip()[:160]
+        if reason:
+            return f"{self.provider_name} API error ({status_code}): {reason}"
+        return f"{self.provider_name} API error ({status_code})"
 
     async def aclose(self) -> None:
         if self._owns_client:

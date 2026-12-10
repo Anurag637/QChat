@@ -155,6 +155,10 @@ def create_app() -> FastAPI:
         return {
             "status": "ok",
             "version": settings.VERSION,
+            "is_serverless": bool(os.environ.get("VERCEL")),
+            "database_ephemeral": bool(
+                os.environ.get("VERCEL") and settings.resolved_database_url.startswith("sqlite")
+            ),
             "auth_required": bool((settings.API_KEY or "").strip()),
             "allow_client_keys": settings.ALLOW_CLIENT_PROVIDER_KEYS,
             "rate_limit_enabled": settings.RATE_LIMIT_ENABLED,

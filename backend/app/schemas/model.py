@@ -49,3 +49,13 @@ class ProviderStatusItem(BaseModel):
     active: bool
     model_count: int
     endpoint_hint: str
+
+
+class ProviderTestRequest(BaseModel):
+    provider: str = Field(..., pattern="^(google|groq|openrouter|huggingface)$")
+
+
+class ProviderTestResponse(BaseModel):
+    provider: str
+    ok: bool
+    message: str
