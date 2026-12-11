@@ -18,7 +18,11 @@ from backend.app.models.registry import ModelSpec, model_registry
 from backend.app.providers.base import ProviderResult
 from backend.app.providers.openai_compat import OpenAICompatibleProvider
 from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry
-from backend.app.routing.engine import SmartRouter
+from backend.app.routing.engine import (
+    SmartRouter,
+    is_provider_wide_error,
+    select_execution_candidates,
+)
 from backend.app.schemas.chat import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -158,15 +162,18 @@ class ChatService:
     async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         plan, msg_dicts, user_prompt_text, guardrail_flags = await self._prepare_execution(request)
         primary = plan.selected_model
-        candidates = [primary] if request.preferred_model else plan.ranked_candidates[:3]
+        candidates = select_execution_candidates(plan, request.preferred_model, self._live_providers())
 
         start = time.perf_counter()
         executed = primary
         result: Optional[ProviderResult] = None
         fallback_triggered = False
         fallback_from: Optional[str] = None
+        skipped_providers: set[str] = set()
 
         for idx, candidate in enumerate(candidates):
+            if candidate.provider in skipped_providers:
+                continue
             provider = self.providers.get(candidate.provider)
             breaker = self.circuits.get(candidate.id)
             if provider is None or not breaker.allow_request():
@@ -188,6 +195,8 @@ class ChatService:
                 fallback_from = primary.id if fallback_triggered else None
                 break
             breaker.record_failure()
+            if is_provider_wide_error(res.error):
+                skipped_providers.add(candidate.provider)
             result = res
 
         if result is None or result.status != "success":
@@ -251,31 +260,12 @@ class ChatService:
 
     async def stream(self, request: ChatCompletionRequest, openai_format: bool = False) -> AsyncIterator[str]:
         plan, msg_dicts, user_prompt_text, guardrail_flags = await self._prepare_execution(request)
-        selected = plan.selected_model
-        provider = self.providers.get(selected.provider)
-        if provider is None:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Provider '{selected.provider}' unavailable.",
-            )
+        primary = plan.selected_model
+        candidates = select_execution_candidates(plan, request.preferred_model, self._live_providers())
 
         req_id = request_id_var.get()
         if not req_id or req_id == "-":
             req_id = generate_request_id()
-
-        if not openai_format:
-            yield self._sse(
-                "meta",
-                {
-                    "request_id": req_id,
-                    "selected_model": selected.id,
-                    "provider": selected.provider,
-                    "strategy_used": plan.strategy_used,
-                    "intent": plan.intent,
-                    "complexity": plan.complexity,
-                    "guardrail_flags": guardrail_flags,
-                },
-            )
 
         start = time.perf_counter()
         chunks: List[str] = []
@@ -283,110 +273,183 @@ class ChatService:
         completion_tokens = 0
         is_mock = False
         error_msg: Optional[str] = None
-        breaker = self.circuits.get(selected.id)
+        completed_success = False
+        executed = primary
+        fallback_triggered = False
+        fallback_from: Optional[str] = None
+        meta_sent = False
         created_ts = int(time.time())
+        skipped_providers: set[str] = set()
 
-        async for chunk in provider.stream_complete(
-            model_id=selected.provider_model_id,
-            messages=msg_dicts,
-            max_tokens=request.max_tokens,
-            temperature=request.temperature,
-            api_key_override=self.provider_keys.get(selected.provider),
-            base_url_override=selected.base_url,
-        ):
-            if chunk.error:
-                error_msg = chunk.error
-                breaker.record_failure()
-                if openai_format:
-                    yield f"data: {json.dumps({'error': {'message': error_msg}})}\n\n"
-                else:
-                    yield self._sse("error", {"error": error_msg})
+        def _build_meta_sse(model_spec: ModelSpec, strat: str) -> str:
+            return self._sse(
+                "meta",
+                {
+                    "request_id": req_id,
+                    "selected_model": model_spec.id,
+                    "provider": model_spec.provider,
+                    "strategy_used": strat,
+                    "intent": plan.intent,
+                    "complexity": plan.complexity,
+                    "guardrail_flags": guardrail_flags,
+                    "fallback_triggered": fallback_triggered,
+                    "fallback_from": fallback_from,
+                },
+            )
+
+        for idx, candidate in enumerate(candidates):
+            if candidate.provider in skipped_providers:
+                continue
+            provider = self.providers.get(candidate.provider)
+            breaker = self.circuits.get(candidate.id)
+            if provider is None or not breaker.allow_request():
+                continue
+
+            error_msg = None
+            candidate_had_error = False
+            async for chunk in provider.stream_complete(
+                model_id=candidate.provider_model_id,
+                messages=msg_dicts,
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+                api_key_override=self.provider_keys.get(candidate.provider),
+                base_url_override=candidate.base_url,
+            ):
+                if chunk.error:
+                    error_msg = chunk.error
+                    candidate_had_error = True
+                    breaker.record_failure()
+                    if is_provider_wide_error(chunk.error):
+                        skipped_providers.add(candidate.provider)
+                    if chunks:
+                        # Bytes were already streamed to the client on this candidate; abort cleanly.
+                        if openai_format:
+                            yield f"data: {json.dumps({'error': {'message': error_msg}})}\n\n"
+                        else:
+                            yield self._sse("error", {"error": error_msg})
+                    break
+                if chunk.delta:
+                    if not meta_sent:
+                        executed = candidate
+                        fallback_triggered = idx > 0
+                        fallback_from = primary.id if fallback_triggered else None
+                        strat = plan.strategy_used + (
+                            f" [FALLBACK from {fallback_from}]" if fallback_triggered and fallback_from else ""
+                        )
+                        if not openai_format:
+                            yield _build_meta_sse(executed, strat)
+                        meta_sent = True
+                    chunks.append(chunk.delta)
+                    if openai_format:
+                        oai_chunk = {
+                            "id": f"chatcmpl-{req_id}",
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": candidate.id,
+                            "choices": [{"index": 0, "delta": {"content": chunk.delta}, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(oai_chunk)}\n\n"
+                    else:
+                        yield self._sse("delta", {"content": chunk.delta})
+                if chunk.done:
+                    is_mock = chunk.is_mock
+                    prompt_tokens = chunk.prompt_tokens or prompt_tokens
+                    completion_tokens = chunk.completion_tokens or max(1, sum(len(c) for c in chunks) // 4)
+
+            if not candidate_had_error:
+                executed = candidate
+                fallback_triggered = idx > 0
+                fallback_from = primary.id if fallback_triggered else None
+                breaker.record_success()
+                completed_success = True
                 break
-            if chunk.delta:
-                chunks.append(chunk.delta)
+            if chunks:
+                break
+
+        if error_msg or not completed_success:
+            final_err = error_msg or "No healthy provider available."
+            if not chunks:
+                if not openai_format and not meta_sent:
+                    yield _build_meta_sse(executed, plan.strategy_used)
                 if openai_format:
-                    oai_chunk = {
-                        "id": f"chatcmpl-{req_id}",
-                        "object": "chat.completion.chunk",
-                        "created": created_ts,
-                        "model": selected.id,
-                        "choices": [{"index": 0, "delta": {"content": chunk.delta}, "finish_reason": None}],
-                    }
-                    yield f"data: {json.dumps(oai_chunk)}\n\n"
+                    yield f"data: {json.dumps({'error': {'message': final_err}})}\n\n"
                 else:
-                    yield self._sse("delta", {"content": chunk.delta})
-            if chunk.done:
-                is_mock = chunk.is_mock
-                prompt_tokens = chunk.prompt_tokens or prompt_tokens
-                completion_tokens = chunk.completion_tokens or max(1, sum(len(c) for c in chunks) // 4)
+                    yield self._sse("error", {"error": final_err})
+            return
+
+        strategy_display = plan.strategy_used
+        if fallback_triggered and fallback_from:
+            strategy_display += f" [FALLBACK from {fallback_from}]"
+
+        if not meta_sent and not openai_format:
+            yield _build_meta_sse(executed, strategy_display)
 
         full_text = "".join(chunks)
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
         tps = round(completion_tokens / (latency_ms / 1000.0), 2) if latency_ms > 0 and completion_tokens else 0.0
-        if not error_msg:
-            breaker.record_success()
         cost = (
             0.0
-            if (is_mock or error_msg)
-            else round(((prompt_tokens + completion_tokens) / 1000.0) * selected.cost_per_1k_tokens, 6)
+            if is_mock
+            else round(((prompt_tokens + completion_tokens) / 1000.0) * executed.cost_per_1k_tokens, 6)
         )
 
-        if not error_msg:
-            factory = get_session_factory()
-            async with factory() as stream_db:
-                helper = ChatService(
-                    db=stream_db,
-                    providers=self.providers,
-                    circuits=self.circuits,
-                    provider_keys=self.provider_keys,
-                )
-                await helper._persist_turn(
-                    session_id=request.session_id,
-                    user_prompt=user_prompt_text,
-                    assistant_text=full_text,
-                    request_id=req_id,
-                    model=selected,
-                    strategy_used=plan.strategy_used,
-                    routing_policy=plan.routing_policy,
-                    intent=plan.intent,
-                    complexity=plan.complexity,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    latency_ms=latency_ms,
-                    tokens_per_second=tps,
-                    cost_estimate=cost,
-                    guardrail_flags=guardrail_flags,
-                    fallback_triggered=False,
-                    fallback_from=None,
-                    replace_history=request.replace_history,
-                    prior_messages=msg_dicts,
-                )
+        factory = get_session_factory()
+        async with factory() as stream_db:
+            helper = ChatService(
+                db=stream_db,
+                providers=self.providers,
+                circuits=self.circuits,
+                provider_keys=self.provider_keys,
+            )
+            await helper._persist_turn(
+                session_id=request.session_id,
+                user_prompt=user_prompt_text,
+                assistant_text=full_text,
+                request_id=req_id,
+                model=executed,
+                strategy_used=strategy_display,
+                routing_policy=plan.routing_policy,
+                intent=plan.intent,
+                complexity=plan.complexity,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                latency_ms=latency_ms,
+                tokens_per_second=tps,
+                cost_estimate=cost,
+                guardrail_flags=guardrail_flags,
+                fallback_triggered=fallback_triggered,
+                fallback_from=fallback_from,
+                replace_history=request.replace_history,
+                prior_messages=msg_dicts,
+            )
 
-            if openai_format:
-                final_chunk = {
-                    "id": f"chatcmpl-{req_id}",
-                    "object": "chat.completion.chunk",
-                    "created": created_ts,
-                    "model": selected.id,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
-                yield f"data: {json.dumps(final_chunk)}\n\n"
-                yield "data: [DONE]\n\n"
-            else:
-                yield self._sse(
-                    "done",
-                    {
-                        "request_id": req_id,
-                        "session_id": request.session_id,
-                        "selected_model": selected.id,
-                        "latency_ms": latency_ms,
-                        "tokens_per_second": tps,
-                        "estimated_cost": cost,
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "is_mock": is_mock,
-                    },
-                )
+        if openai_format:
+            final_chunk = {
+                "id": f"chatcmpl-{req_id}",
+                "object": "chat.completion.chunk",
+                "created": created_ts,
+                "model": executed.id,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+            yield f"data: {json.dumps(final_chunk)}\n\n"
+            yield "data: [DONE]\n\n"
+        else:
+            yield self._sse(
+                "done",
+                {
+                    "request_id": req_id,
+                    "session_id": request.session_id,
+                    "selected_model": executed.id,
+                    "latency_ms": latency_ms,
+                    "tokens_per_second": tps,
+                    "estimated_cost": cost,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "is_mock": is_mock,
+                    "fallback_triggered": fallback_triggered,
+                    "fallback_from": fallback_from,
+                },
+            )
 
     async def _prepare_execution(self, request: ChatCompletionRequest):
         last_user = next((m.content.strip() for m in reversed(request.messages) if m.role == "user"), "")

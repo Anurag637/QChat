@@ -9,7 +9,7 @@ def test_fast_qa_routes_to_fast_tier():
     plan = router.analyze_prompt("What is 2 + 2?")
     assert plan.intent == "fast_qa"
     assert plan.complexity == "low"
-    assert plan.selected_model.id == "groq/llama-3.1-8b-instant"
+    assert plan.selected_model.id == "groq/openai/gpt-oss-20b"
     assert len(plan.alternative_candidates) == 3
     assert plan.selected_model.id not in plan.alternative_candidates
 

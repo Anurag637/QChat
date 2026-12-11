@@ -28,7 +28,7 @@ async def test_mock_fallback_when_api_key_missing():
 async def test_live_completion_parses_usage_and_content():
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        assert body["model"] == "llama-3.1-8b-instant"
+        assert body["model"] == "openai/gpt-oss-20b"
         return httpx.Response(
             200,
             json={
@@ -47,7 +47,7 @@ async def test_live_completion_parses_usage_and_content():
     )
     try:
         assert provider.is_live is True
-        result = await provider.complete(model_id="llama-3.1-8b-instant", prompt="What is 2+2?")
+        result = await provider.complete(model_id="openai/gpt-oss-20b", prompt="What is 2+2?")
         assert result.status == "success"
         assert result.is_mock is False
         assert result.text == "4"
@@ -87,7 +87,7 @@ async def test_stream_complete_mock_and_live_sse():
         env_var_name="GROQ_API_KEY",
     )
     try:
-        chunks = [c async for c in mock_provider.stream_complete(model_id="llama-3.1-8b-instant", prompt="Hi")]
+        chunks = [c async for c in mock_provider.stream_complete(model_id="openai/gpt-oss-20b", prompt="Hi")]
         assert any(c.delta for c in chunks)
         assert chunks[-1].done is True
         assert chunks[-1].is_mock is True
@@ -112,7 +112,7 @@ async def test_stream_complete_mock_and_live_sse():
         client=async_client,
     )
     try:
-        chunks = [c async for c in live_provider.stream_complete(model_id="llama-3.1-8b-instant", prompt="Hi")]
+        chunks = [c async for c in live_provider.stream_complete(model_id="openai/gpt-oss-20b", prompt="Hi")]
         combined = "".join(c.delta for c in chunks)
         assert combined == "Hello world!"
         assert chunks[-1].done is True

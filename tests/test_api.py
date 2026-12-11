@@ -193,7 +193,7 @@ def test_arena_benchmark_and_templates_crud(client):
         "/api/v1/routing/arena",
         json={
             "prompt": "Give a one-line Python list comprehension example.",
-            "models": ["groq/llama-3.1-8b-instant", "meta-llama/Llama-3.1-8B-Instruct"],
+            "models": ["groq/openai/gpt-oss-20b", "meta-llama/Llama-3.1-8B-Instruct"],
         },
     )
     assert arena.status_code == 200
@@ -335,12 +335,12 @@ def test_automatic_fallback_when_primary_provider_fails(make_client):
     data = res.json()
     assert data["status"] == "success"
     assert data["fallback_triggered"] is True
-    assert data["fallback_from"] == "groq/llama-3.1-8b-instant"
+    assert data["fallback_from"] == "groq/openai/gpt-oss-20b"
     assert data["provider"] == "huggingface"
     assert data["response_text"] == "Recovered via HF fallback"
 
     health = client.get("/health").json()
-    assert "groq/llama-3.1-8b-instant" in health["open_circuits"]
+    assert "groq/openai/gpt-oss-20b" in health["open_circuits"]
 
     reset = client.post("/api/v1/monitoring/circuits/reset")
     assert reset.status_code == 200
@@ -664,3 +664,45 @@ def test_custom_model_db_sync_and_sqlite_column_migration(make_client, tmp_path)
 
     deleted = client.delete(f"/api/v1/models/custom/{custom_id}")
     assert deleted.status_code == 204
+
+
+def test_streaming_automatic_fallback_on_model_404(make_client):
+    sse_ok = (
+        'data: {"choices":[{"delta":{"content":"Fallback "}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"works!"}}]}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["model"] == "openai/gpt-oss-20b":
+            return httpx.Response(
+                404,
+                json={"error": {"message": "The model `openai/gpt-oss-20b` does not exist or you do not have access to it."}},
+            )
+        return httpx.Response(200, content=sse_ok, headers={"content-type": "text/event-stream"})
+
+    client = make_client(GROQ_API_KEY="live-groq-stream", CIRCUIT_FAILURE_THRESHOLD="1")
+    client.app.state.providers["groq"] = OpenAICompatibleProvider(
+        provider_name="Groq",
+        base_url="https://api.groq.com/openai/v1",
+        api_key="live-groq-stream",
+        env_var_name="GROQ_API_KEY",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(groq_handler)),
+    )
+
+    with client.stream(
+        "POST",
+        "/api/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "Hi"}], "stream": True},
+    ) as stream_res:
+        assert stream_res.status_code == 200
+        raw = "".join(stream_res.iter_text())
+        assert "event: error" not in raw
+        assert "Fallback " in raw
+        assert "works!" in raw
+        assert '"fallback_triggered": true' in raw
+        assert '"fallback_from": "groq/openai/gpt-oss-20b"' in raw
+
+    health = client.get("/health").json()
+    assert "groq/openai/gpt-oss-20b" in health["open_circuits"]

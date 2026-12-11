@@ -343,3 +343,35 @@ class SmartRouter:
             total += 0.25
 
         return round(total, 4), cap, speed, cost
+
+
+def select_execution_candidates(
+    plan: RoutingPlan,
+    preferred_model: Optional[str],
+    live_providers: Optional[Set[str]] = None,
+    limit: int = 8,
+) -> List[ModelSpec]:
+    """Build ordered failover candidates, staying on live providers when configured."""
+    if preferred_model:
+        return [plan.selected_model]
+    ranked = plan.ranked_candidates
+    live_set = live_providers or set()
+    if live_set:
+        live_only = [m for m in ranked if m.provider in live_set]
+        if live_only:
+            ranked = live_only
+    return ranked[:limit]
+
+
+def is_provider_wide_error(error_msg: Optional[str]) -> bool:
+    """Return True when an upstream error applies to the whole provider rather than one model ID."""
+    if not error_msg:
+        return False
+    lowered = error_msg.lower()
+    return (
+        "(401)" in lowered
+        or "(403)" in lowered
+        or "(502)" in lowered
+        or "(503)" in lowered
+        or "connection error" in lowered
+    )

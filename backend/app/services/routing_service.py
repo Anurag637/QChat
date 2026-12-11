@@ -19,7 +19,11 @@ from backend.app.models.registry import ModelSpec, model_registry
 from backend.app.providers.base import ProviderResult
 from backend.app.providers.openai_compat import OpenAICompatibleProvider
 from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry
-from backend.app.routing.engine import SmartRouter
+from backend.app.routing.engine import (
+    SmartRouter,
+    is_provider_wide_error,
+    select_execution_candidates,
+)
 from backend.app.schemas.routing import (
     ArenaModelResult,
     ArenaRequest,
@@ -144,14 +148,15 @@ class RoutingService:
             )
 
         if not cache_hit:
-            candidates_to_try: List[ModelSpec] = (
-                [primary_model] if request.preferred_model else plan.ranked_candidates[:3]
-            )
+            candidates_to_try = select_execution_candidates(plan, request.preferred_model, live_providers)
 
             async def _execute_primary_with_fallback() -> Tuple[ModelSpec, ProviderResult, bool, Optional[str]]:
                 last_error_result: Optional[ProviderResult] = None
                 last_model = primary_model
+                skipped_providers: set[str] = set()
                 for idx, candidate in enumerate(candidates_to_try):
+                    if candidate.provider in skipped_providers:
+                        continue
                     last_model = candidate
                     result = await self._invoke_model(
                         model=candidate,
@@ -163,6 +168,8 @@ class RoutingService:
                         did_fallback = idx > 0
                         origin = primary_model.id if did_fallback else None
                         return candidate, result, did_fallback, origin
+                    if is_provider_wide_error(result.error):
+                        skipped_providers.add(candidate.provider)
                     last_error_result = result
                 return (
                     last_model,
