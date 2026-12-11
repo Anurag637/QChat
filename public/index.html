@@ -58,6 +58,9 @@
         </button>
 
         <div id="workbench-nav" class="workbench-nav" hidden>
+          <button type="button" role="tab" id="tab-btn-agents" class="nav-item icon-start" aria-selected="false">
+            <span>Agents &amp; Docs</span>
+          </button>
           <button type="button" role="tab" id="tab-btn-lab" class="nav-item icon-start" aria-selected="false">
             <span>Routing &amp; Arena</span>
           </button>
@@ -272,6 +275,17 @@
                     </svg>
                     <span>Attach</span>
                   </button>
+
+                  <div class="inline-select-pill">
+                    <label for="chat-mode-select" class="sr-only">Agent Mode</label>
+                    <select id="chat-mode-select" name="chat_mode" class="model-select compact-select">
+                      <option value="">Direct Chat</option>
+                      <option value="react">Agent (Tools)</option>
+                      <option value="research">Deep Research</option>
+                      <option value="debate">Debate &amp; Judge</option>
+                      <option value="analyst">Data &amp; CSV Analyst</option>
+                    </select>
+                  </div>
 
                   <div class="inline-select-pill">
                     <label for="chat-policy" class="sr-only">Routing Policy</label>
@@ -803,6 +817,150 @@
 
           <div id="models-status" class="form-status" role="status" aria-live="polite"></div>
           <div id="models-grid" class="models-grid"></div>
+        </div>
+      </section>
+
+      <!-- ===================== VIEW 6: AGENTS, DOCS & MEMORY ===================== -->
+      <section role="tabpanel" id="panel-agents" aria-labelledby="tab-btn-agents" class="workspace-scroll" hidden>
+        <div class="workspace-container">
+          <div class="view-header">
+            <h1>AI Agents, Knowledge Base &amp; Memory</h1>
+            <p>Build custom multi-step agents, upload private RAG documents, and manage persistent memory scoped cleanly to your account.</p>
+          </div>
+
+          <div id="agents-status" class="form-status" role="status" aria-live="polite"></div>
+
+          <div class="surface-card">
+            <div class="badge-row">
+              <h2>Available &amp; Custom Agents</h2>
+              <button type="button" id="refresh-agents-btn" class="btn-subtle btn-compact">Refresh</button>
+            </div>
+            <div id="agents-list-grid" class="models-grid"></div>
+          </div>
+
+          <div class="playground-grid">
+            <form id="agent-builder-form" class="surface-card nested-form" novalidate>
+              <div class="badge-row">
+                <h2>Create Custom Agent</h2>
+                <span class="badge">Per-User</span>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="agent-name-input">Agent Name *</label>
+                  <input type="text" id="agent-name-input" placeholder="e.g., Docs Researcher" maxlength="120" required>
+                </div>
+                <div class="field">
+                  <label for="agent-mode-select">Workflow Mode</label>
+                  <select id="agent-mode-select">
+                    <option value="react">ReAct Tool Loop</option>
+                    <option value="research">Deep Research</option>
+                    <option value="debate">Multi-Model Debate</option>
+                    <option value="analyst">Data &amp; CSV Analyst</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="agent-desc-input">Description</label>
+                <input type="text" id="agent-desc-input" placeholder="What this agent specializes in..." maxlength="300">
+              </div>
+
+              <div class="field">
+                <label for="agent-sys-input">System Instructions</label>
+                <textarea id="agent-sys-input" rows="3" maxlength="6000" placeholder="Role, formatting rules, verification standards..."></textarea>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="agent-planner-model">Planner Model (Fast/Cheap)</label>
+                  <select id="agent-planner-model">
+                    <option value="">Auto-Route (Smart Router)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="agent-synth-model">Synthesizer Model (Capable)</label>
+                  <select id="agent-synth-model">
+                    <option value="">Auto-Route (Smart Router)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field">
+                <span class="field-caption">Allowed Tools</span>
+                <div id="agent-tools-checkboxes" class="agent-tools-checks">
+                  <label class="checkbox-field"><input type="checkbox" value="web_search" checked><span>web_search</span></label>
+                  <label class="checkbox-field"><input type="checkbox" value="web_fetch" checked><span>web_fetch</span></label>
+                  <label class="checkbox-field"><input type="checkbox" value="calculator" checked><span>calculator</span></label>
+                  <label class="checkbox-field"><input type="checkbox" value="rag_search" checked><span>rag_search</span></label>
+                  <label class="checkbox-field"><input type="checkbox" value="memory_search" checked><span>memory_search</span></label>
+                  <label class="checkbox-field"><input type="checkbox" value="csv_analyze"><span>csv_analyze</span></label>
+                  <label class="checkbox-field"><input type="checkbox" value="save_memory"><span>save_memory (approval)</span></label>
+                  <label class="checkbox-field"><input type="checkbox" value="save_template"><span>save_template (approval)</span></label>
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn-accent">Create Custom Agent</button>
+              </div>
+            </form>
+
+            <div class="stack-col">
+              <form id="rag-doc-form" class="surface-card nested-form" novalidate>
+                <div class="badge-row">
+                  <h2>Private Knowledge Base (RAG)</h2>
+                  <span class="badge ok">Isolated per User</span>
+                </div>
+                <p class="hint">Upload text, Markdown, code, JSON, or CSV files for agents to cite privately.</p>
+
+                <div class="field">
+                  <label for="rag-file-picker">Load from file (optional)</label>
+                  <input type="file" id="rag-file-picker" accept=".txt,.md,.csv,.json,.py,.js,.ts,.sql,.html,.css,.yml,.yaml">
+                </div>
+
+                <div class="field">
+                  <label for="rag-doc-name">Document Name *</label>
+                  <input type="text" id="rag-doc-name" placeholder="e.g., architecture-notes.md" maxlength="200" required>
+                </div>
+
+                <div class="field">
+                  <label for="rag-doc-content">Content *</label>
+                  <textarea id="rag-doc-content" rows="4" placeholder="Paste documentation, notes, or CSV rows..." required></textarea>
+                </div>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn-accent btn-compact">Add to Knowledge Base</button>
+                </div>
+
+                <div id="rag-docs-list" class="vault-keys-list"></div>
+              </form>
+
+              <form id="memory-add-form" class="surface-card nested-form" novalidate>
+                <div class="badge-row">
+                  <h2>Persistent Agent Memory</h2>
+                  <span class="badge">Cross-Session</span>
+                </div>
+                <p class="hint">Facts &amp; preferences remembered automatically by Agent runs across sessions.</p>
+
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="memory-category-input">Category</label>
+                    <input type="text" id="memory-category-input" value="preference" maxlength="64">
+                  </div>
+                  <div class="field">
+                    <label for="memory-content-input">Memory Fact *</label>
+                    <input type="text" id="memory-content-input" placeholder="e.g., Prefer FastAPI + async SQLAlchemy examples" maxlength="1000" required>
+                  </div>
+                </div>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn-subtle btn-compact">Save Memory</button>
+                </div>
+
+                <div id="memories-list" class="vault-keys-list"></div>
+              </form>
+            </div>
+          </div>
         </div>
       </section>
     </main>

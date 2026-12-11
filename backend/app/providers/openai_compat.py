@@ -2,11 +2,11 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
-from backend.app.providers.base import ProviderResult, StreamChunk
+from backend.app.providers.base import ProviderResult, StreamChunk, ToolCall
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,8 @@ class OpenAICompatibleProvider:
         temperature: float = 0.7,
         api_key_override: Optional[str] = None,
         base_url_override: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
     ) -> ProviderResult:
         normalized_messages = self._normalize_messages(prompt=prompt, messages=messages)
         prompt_text = self._flatten_prompt_text(normalized_messages)
@@ -72,19 +74,26 @@ class OpenAICompatibleProvider:
             "Content-Type": "application/json",
             **self.extra_headers,
         }
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model_id,
             "messages": normalized_messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
 
         try:
             response = await self._client.post(url, headers=headers, json=payload)
             response.raise_for_status()
             data = response.json()
             choices = data.get("choices") or []
-            content = choices[0].get("message", {}).get("content", "") if choices else ""
+            msg_obj = choices[0].get("message", {}) if choices else {}
+            content = msg_obj.get("content") or ""
+            finish_reason = choices[0].get("finish_reason") if choices else None
+            parsed_calls = self._parse_tool_calls(msg_obj.get("tool_calls"))
             usage = data.get("usage") or {}
             prompt_tokens = int(usage.get("prompt_tokens") or max(1, len(prompt_text) // 4))
             completion_tokens = int(usage.get("completion_tokens") or max(1, len(content) // 4))
@@ -94,6 +103,8 @@ class OpenAICompatibleProvider:
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 is_mock=False,
+                tool_calls=parsed_calls,
+                finish_reason=finish_reason,
             )
         except httpx.HTTPStatusError as exc:
             detail = self._extract_error_detail(exc.response.status_code, exc.response.text)
@@ -213,6 +224,27 @@ class OpenAICompatibleProvider:
             )
 
     @staticmethod
+    def _parse_tool_calls(raw_calls: Any) -> Tuple[ToolCall, ...]:
+        if not isinstance(raw_calls, list):
+            return ()
+        calls: List[ToolCall] = []
+        for idx, item in enumerate(raw_calls):
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") or {}
+            name = str(fn.get("name") or item.get("name") or "").strip()
+            if not name:
+                continue
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, dict):
+                args_str = json.dumps(raw_args)
+            else:
+                args_str = str(raw_args or "{}")
+            call_id = str(item.get("id") or f"call_{idx}_{name}")
+            calls.append(ToolCall(id=call_id, name=name, arguments_json=args_str))
+        return tuple(calls)
+
+    @staticmethod
     def _normalize_messages(
         prompt: Optional[str],
         messages: Optional[List[Dict[str, Any]]],
@@ -220,9 +252,28 @@ class OpenAICompatibleProvider:
         if messages:
             normalized: List[Dict[str, Any]] = []
             for m in messages:
+                role = m.get("role") or "user"
+                tool_calls = m.get("tool_calls")
+                tool_call_id = m.get("tool_call_id")
                 text = (m.get("content") or "").strip()
                 atts = m.get("attachments") or []
-                if not text and not atts:
+                if not text and not atts and not tool_calls:
+                    continue
+
+                if role == "tool" and tool_call_id:
+                    normalized.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": str(tool_call_id),
+                            "content": m.get("content") or "",
+                        }
+                    )
+                    continue
+
+                if role == "assistant" and tool_calls:
+                    entry: Dict[str, Any] = {"role": "assistant", "tool_calls": tool_calls}
+                    entry["content"] = text if text else None
+                    normalized.append(entry)
                     continue
 
                 text_blocks: List[str] = [text] if text else []
@@ -246,12 +297,12 @@ class OpenAICompatibleProvider:
                 if image_parts:
                     normalized.append(
                         {
-                            "role": m["role"],
+                            "role": role,
                             "content": [{"type": "text", "text": combined_text}, *image_parts],
                         }
                     )
                 else:
-                    normalized.append({"role": m["role"], "content": combined_text})
+                    normalized.append({"role": role, "content": combined_text})
             return normalized
         if prompt is not None:
             return [{"role": "user", "content": prompt}]

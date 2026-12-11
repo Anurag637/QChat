@@ -1,5 +1,14 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """Structured tool invocation returned by an LLM provider."""
+
+    id: str
+    name: str
+    arguments_json: str = "{}"
 
 
 @dataclass(frozen=True)
@@ -12,6 +21,8 @@ class ProviderResult:
     completion_tokens: int = 0
     error: Optional[str] = None
     is_mock: bool = False
+    tool_calls: Tuple[ToolCall, ...] = ()
+    finish_reason: Optional[str] = None
 
 
 @dataclass(frozen=True)

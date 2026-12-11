@@ -2694,6 +2694,127 @@ body.shared-viewer-mode .msg-feedback-row {
   }
 }
 
+/* Agent Trace Timeline, Charts, Approvals & Builder Controls */
+.agent-timeline-box {
+  margin-block: 0.45rem 0.65rem;
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background-color: var(--bg-elevated);
+  padding: 0.45rem 0.7rem;
+}
+
+.agent-timeline-box summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.agent-steps-list {
+  margin: 0.55rem 0 0;
+  padding-inline-start: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.agent-step-item {
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--text-main);
+}
+
+.agent-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.agent-step-preview {
+  margin-top: 0.2rem;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.agent-citations-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.35rem;
+}
+
+.agent-citation-link {
+  font-size: 0.74rem;
+  padding: 0.14rem 0.48rem;
+  border-radius: 999px;
+  border: 1px solid var(--control-border);
+  background-color: var(--bg-surface);
+  color: var(--accent);
+  text-decoration: none;
+  max-inline-size: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-citation-link:hover {
+  border-color: var(--accent);
+}
+
+.agent-approval-card {
+  margin-block: 0.55rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 12px;
+  border: 1px solid color-mix(in oklab, var(--warn) 55%, var(--hairline));
+  background-color: color-mix(in oklab, var(--warn) 10%, var(--bg-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.agent-approval-card pre {
+  margin: 0;
+  font-size: 0.78rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 8px;
+  background-color: var(--bg-elevated);
+  overflow-x: auto;
+}
+
+.agent-chart-card {
+  margin-block: 0.6rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  background-color: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.agent-chart-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 160px) 1fr auto;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.78rem;
+}
+
+.agent-tools-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem 0.85rem;
+}
+
+.field-caption {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
 .install-guide-note {
   margin: 0;
   padding: 0.65rem 0.75rem;

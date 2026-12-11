@@ -160,3 +160,120 @@ class CustomModel(Base):
     supports_reasoning = Column(Boolean, nullable=False, default=True)
     base_url = Column(String(256), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class AgentDefinition(Base):
+    """Built-in or user-created AI agent preset with mode, prompt, tools, and model pipeline."""
+
+    __tablename__ = "agent_definitions"
+
+    id = Column(String(64), primary_key=True)
+    user_id = Column(String(64), index=True, nullable=True)
+    name = Column(String(120), nullable=False, index=True)
+    description = Column(String(300), nullable=False, default="")
+    mode = Column(String(32), nullable=False, default="react")  # react | research | debate | analyst
+    system_prompt = Column(Text, nullable=False, default="")
+    allowed_tools_json = Column(Text, nullable=False, default="[]")
+    planner_model = Column(String(128), nullable=True)
+    synthesizer_model = Column(String(128), nullable=True)
+    max_steps = Column(Integer, nullable=False, default=5)
+    is_builtin = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class AgentRun(Base):
+    """Execution trace container for a multi-step agent, research, debate, or data analysis run."""
+
+    __tablename__ = "agent_runs"
+
+    id = Column(String(64), primary_key=True)
+    user_id = Column(String(64), index=True, nullable=True)
+    session_id = Column(String(64), index=True, nullable=True)
+    agent_id = Column(String(64), index=True, nullable=True)
+    mode = Column(String(32), nullable=False, default="react")
+    prompt = Column(Text, nullable=False)
+    status = Column(String(32), nullable=False, default="running")
+    pending_tool_json = Column(Text, nullable=True)
+    messages_json = Column(Text, nullable=True)
+    final_answer = Column(Text, nullable=False, default="")
+    total_steps = Column(Integer, nullable=False, default=0)
+    total_cost = Column(Float, nullable=False, default=0.0)
+    total_latency_ms = Column(Float, nullable=False, default=0.0)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+    steps = relationship(
+        "AgentStep",
+        back_populates="run",
+        cascade="all, delete-orphan",
+        order_by="AgentStep.step_index.asc()",
+    )
+
+
+class AgentStep(Base):
+    """Single step inside an AgentRun (plan, tool call, observation, debate turn, synthesis)."""
+
+    __tablename__ = "agent_steps"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(String(64), ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True, nullable=False)
+    step_index = Column(Integer, nullable=False)
+    step_type = Column(String(32), nullable=False)
+    model_used = Column(String(128), nullable=True)
+    tool_name = Column(String(64), nullable=True)
+    input_json = Column(Text, nullable=True)
+    output_preview = Column(Text, nullable=False, default="")
+    citations_json = Column(Text, nullable=True)
+    latency_ms = Column(Float, nullable=False, default=0.0)
+    cost_estimate = Column(Float, nullable=False, default=0.0)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+    run = relationship("AgentRun", back_populates="steps")
+
+
+class UserMemory(Base):
+    """Durable user-owned knowledge/preferences accessible across sessions."""
+
+    __tablename__ = "user_memories"
+
+    id = Column(String(64), primary_key=True)
+    user_id = Column(String(64), index=True, nullable=True)
+    category = Column(String(64), nullable=False, default="general")
+    content = Column(Text, nullable=False)
+    source_session_id = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class UserDocument(Base):
+    """User-uploaded document metadata for private RAG retrieval."""
+
+    __tablename__ = "user_documents"
+
+    id = Column(String(64), primary_key=True)
+    user_id = Column(String(64), index=True, nullable=True)
+    filename = Column(String(200), nullable=False)
+    mime_type = Column(String(100), nullable=False, default="text/plain")
+    char_count = Column(Integer, nullable=False, default=0)
+    chunk_count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+    chunks = relationship(
+        "UserDocumentChunk",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        order_by="UserDocumentChunk.chunk_index.asc()",
+    )
+
+
+class UserDocumentChunk(Base):
+    """Searchable text chunk belonging to a UserDocument."""
+
+    __tablename__ = "user_document_chunks"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    document_id = Column(String(64), ForeignKey("user_documents.id", ondelete="CASCADE"), index=True, nullable=False)
+    user_id = Column(String(64), index=True, nullable=True)
+    chunk_index = Column(Integer, nullable=False)
+    content_text = Column(Text, nullable=False)
+
+    document = relationship("UserDocument", back_populates="chunks")

@@ -109,13 +109,15 @@ def get_engine() -> AsyncEngine:
 
 
 async def _seed_initial_data() -> None:
-    """Populate default prompt templates and persisted custom models if empty."""
+    """Populate default prompt templates, built-in agents, and persisted custom models if empty."""
     assert _session_factory is not None
+    from backend.app.agents.service import AgentService
     from backend.app.services.model_service import CustomModelService
     from backend.app.services.template_service import TemplateService
 
     async with _session_factory() as db:
         await TemplateService.seed_defaults(db)
+        await AgentService.seed_defaults(db)
         await CustomModelService.load_from_db(db)
 
 
@@ -151,6 +153,18 @@ def _run_schema_migrations(sync_conn) -> None:
         cols = {c["name"] for c in inspector.get_columns("custom_models")}
         if "user_id" not in cols:
             sync_conn.execute(text("ALTER TABLE custom_models ADD COLUMN user_id VARCHAR(64)"))
+
+    if inspector.has_table("agent_runs"):
+        cols = {c["name"] for c in inspector.get_columns("agent_runs")}
+        if "pending_tool_json" not in cols:
+            sync_conn.execute(text("ALTER TABLE agent_runs ADD COLUMN pending_tool_json TEXT"))
+        if "messages_json" not in cols:
+            sync_conn.execute(text("ALTER TABLE agent_runs ADD COLUMN messages_json TEXT"))
+
+    if inspector.has_table("agent_steps"):
+        cols = {c["name"] for c in inspector.get_columns("agent_steps")}
+        if "citations_json" not in cols:
+            sync_conn.execute(text("ALTER TABLE agent_steps ADD COLUMN citations_json TEXT"))
 
 
 async def ensure_schema_ready(database_url: Optional[str] = None) -> None:

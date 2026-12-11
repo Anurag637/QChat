@@ -28,6 +28,7 @@ from backend.app.providers.local import create_local_provider, discover_local_mo
 from backend.app.providers.openrouter import create_openrouter_provider
 from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry, CircuitState
 from backend.app.resilience.rate_limiter import SlidingWindowRateLimiter
+from backend.app.agents.service import AgentService
 from backend.app.services.model_service import CustomModelService
 from backend.app.services.monitoring_service import MonitoringService
 from backend.app.services.provider_catalog import clear_catalog_cache
@@ -45,6 +46,7 @@ async def lifespan(app: FastAPI):
     await init_db()
     async with get_session_factory()() as db:
         await TemplateService.seed_defaults(db)
+        await AgentService.seed_defaults(db)
         await CustomModelService.load_from_db(db)
     await init_cache()
 
