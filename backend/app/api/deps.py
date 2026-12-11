@@ -1,8 +1,12 @@
-from typing import Dict
+from typing import Dict, Optional
 
-from fastapi import Request
+from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import get_settings
+from backend.app.core.security import decode_session_token, extract_session_token
+from backend.app.db.models import User
+from backend.app.db.session import get_db
 from backend.app.providers.google import create_google_provider
 from backend.app.providers.groq import create_groq_provider
 from backend.app.providers.huggingface import create_huggingface_provider
@@ -10,6 +14,7 @@ from backend.app.providers.local import create_local_provider
 from backend.app.providers.openai_compat import OpenAICompatibleProvider
 from backend.app.providers.openrouter import create_openrouter_provider
 from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry
+from backend.app.services.auth_service import AuthService
 
 _BYOK_HEADERS: Dict[str, str] = {
     "google": "X-Google-Key",
@@ -55,3 +60,44 @@ def extract_provider_keys(request: Request) -> Dict[str, str]:
         if val:
             keys[provider_name] = val
     return keys
+
+
+async def get_optional_current_user(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> Optional[User]:
+    """Return the signed-in User from session cookie/Bearer JWT, or None for Guest mode."""
+    if hasattr(request.state, "_qchat_user_loaded"):
+        return getattr(request.state, "_qchat_user", None)
+    token = extract_session_token(request)
+    claims = decode_session_token(token)
+    user: Optional[User] = None
+    if claims and claims.get("sub"):
+        user = await db.get(User, str(claims["sub"]))
+    request.state._qchat_user_loaded = True
+    request.state._qchat_user = user
+    return user
+
+
+async def require_authenticated_user(
+    user: Optional[User] = Depends(get_optional_current_user),
+) -> User:
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sign in required for account settings or cloud key vault.",
+        )
+    return user
+
+
+async def resolve_effective_provider_keys(
+    request: Request,
+    db: AsyncSession,
+    user: Optional[User] = None,
+) -> Dict[str, str]:
+    """Combine logged-in user's encrypted cloud vault keys with explicit request BYOK header overrides."""
+    merged: Dict[str, str] = {}
+    if user is not None:
+        merged.update(await AuthService.get_decrypted_vault_keys(db, user.id))
+    merged.update(extract_provider_keys(request))
+    return merged

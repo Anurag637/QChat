@@ -1,9 +1,51 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import declarative_base, relationship
 
 Base = declarative_base()
+
+
+class User(Base):
+    """Registered QChat user account (Email/Password or Google OAuth) with personalization preferences."""
+
+    __tablename__ = "users"
+
+    id = Column(String(64), primary_key=True)
+    email = Column(String(255), unique=True, index=True, nullable=False)
+    name = Column(String(120), nullable=False)
+    password_hash = Column(String(255), nullable=True)
+    google_sub = Column(String(128), unique=True, index=True, nullable=True)
+    avatar_url = Column(String(500), nullable=True)
+    about_me = Column(Text, nullable=False, default="")
+    response_style = Column(Text, nullable=False, default="")
+    preferred_model = Column(String(128), nullable=True)
+    routing_policy = Column(String(32), nullable=False, default="balanced")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    last_login_at = Column(DateTime(timezone=True), nullable=True)
+
+    provider_keys = relationship(
+        "UserProviderKey",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+
+
+class UserProviderKey(Base):
+    """Encrypted upstream BYOK provider credentials scoped per user."""
+
+    __tablename__ = "user_provider_keys"
+    __table_args__ = (UniqueConstraint("user_id", "provider", name="uq_user_provider_key"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    provider = Column(String(32), nullable=False)
+    encrypted_key = Column(Text, nullable=False)
+    key_hint = Column(String(32), nullable=False, default="••••")
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+    user = relationship("User", back_populates="provider_keys")
 
 
 class InferenceLog(Base):
@@ -13,6 +55,7 @@ class InferenceLog(Base):
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     request_id = Column(String(64), index=True, nullable=False)
+    user_id = Column(String(64), index=True, nullable=True)
     timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
     prompt = Column(Text, nullable=False)
     selected_model = Column(String(128), index=True, nullable=False)
@@ -45,6 +88,9 @@ class ChatSession(Base):
     __tablename__ = "chat_sessions"
 
     id = Column(String(64), primary_key=True)
+    user_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True)
+    share_token = Column(String(64), unique=True, index=True, nullable=True)
+    is_public = Column(Boolean, nullable=False, default=False)
     title = Column(String(200), nullable=False, default="New Chat")
     system_prompt = Column(Text, nullable=False, default="")
     preferred_model = Column(String(128), nullable=True)
@@ -86,7 +132,8 @@ class PromptTemplate(Base):
     __tablename__ = "prompt_templates"
 
     id = Column(String(64), primary_key=True)
-    name = Column(String(120), nullable=False, unique=True)
+    user_id = Column(String(64), index=True, nullable=True)
+    name = Column(String(120), nullable=False, index=True)
     category = Column(String(64), nullable=False, default="general")
     description = Column(String(300), nullable=False, default="")
     content = Column(Text, nullable=False)
@@ -101,6 +148,7 @@ class CustomModel(Base):
     __tablename__ = "custom_models"
 
     id = Column(String(160), primary_key=True)
+    user_id = Column(String(64), index=True, nullable=True)
     provider = Column(String(32), nullable=False)
     provider_model_id = Column(String(160), nullable=False)
     display_name = Column(String(160), nullable=False)

@@ -44,6 +44,23 @@ let codeBlockCounter = 0;
 let metricsRefreshTimer = null;
 let gatewayEnv = { isServerless: false, databaseEphemeral: false };
 let lastCompositionEndAt = null;
+let authState = { authenticated: false, user: null, google_oauth_enabled: false, vault_keys: [] };
+let authMode = "login";
+let activeSessionIsPublic = false;
+let isSharedViewerMode = false;
+
+const VAULT_PROVIDERS = [
+  { id: "google", label: "Google Gemini", placeholder: "AIza..." },
+  { id: "groq", label: "Groq", placeholder: "gsk_..." },
+  { id: "openrouter", label: "OpenRouter", placeholder: "sk-or-..." },
+  { id: "huggingface", label: "Hugging Face", placeholder: "hf_..." },
+];
+
+function currentMirroredSessionsKey() {
+  return authState.authenticated && authState.user?.id
+    ? `qchat_sessions_mirror_${authState.user.id}`
+    : LOCAL_SESSIONS_KEY;
+}
 
 function clearElement(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
@@ -212,7 +229,7 @@ mobileQuery.addEventListener("change", (e) => {
  * ============================ */
 function readMirroredSessions() {
   try {
-    const raw = window.localStorage.getItem(LOCAL_SESSIONS_KEY);
+    const raw = window.localStorage.getItem(currentMirroredSessionsKey());
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? parsed : {};
@@ -228,7 +245,7 @@ function writeMirroredSessions(map) {
     for (const s of entries.slice(0, 15)) {
       trimmed[s.id] = s;
     }
-    window.localStorage.setItem(LOCAL_SESSIONS_KEY, JSON.stringify(trimmed));
+    window.localStorage.setItem(currentMirroredSessionsKey(), JSON.stringify(trimmed));
   } catch {
     /* Ignore quota errors */
   }
@@ -429,7 +446,8 @@ async function checkHealth() {
     const byokLive = Object.entries(BYOK_STORAGE_KEYS)
       .filter(([, cfg]) => getByokValue(cfg.storage).trim())
       .map(([name]) => name);
-    const live = Array.from(new Set([...(data.live_providers || []), ...byokLive]));
+    const vaultLive = (authState.vault_keys || []).filter((k) => k.configured).map((k) => k.provider);
+    const live = Array.from(new Set([...(data.live_providers || []), ...byokLive, ...vaultLive]));
     const openCircuits = (data.open_circuits || []).length;
 
     const label = live.length > 0 ? `Live: ${live.join(", ")}` : "Demo Mode (Mock)";
@@ -470,6 +488,7 @@ async function populateModelSelects() {
     { id: "chat-model", defaultLabel: "Auto-Route (Smart Router)" },
     { id: "preferred-model", defaultLabel: "Auto-Route (Smart Router)" },
     { id: "shadow-model", defaultLabel: "Auto-Pick Runner-Up" },
+    { id: "profile-preferred-model", defaultLabel: "Auto-Route (Smart Router)" },
   ];
   try {
     const models = await fetchModels();
@@ -1148,7 +1167,7 @@ function appendChatBubble(role, content, metaSummary = "", traceDetail = "", tri
       uActions.className = "user-msg-actions";
       const editBtn = document.createElement("button");
       editBtn.type = "button";
-      editBtn.className = "msg-action-btn";
+      editBtn.className = "msg-action-btn msg-edit-btn";
       editBtn.textContent = "Edit";
       editBtn.addEventListener("click", () => startEditMessage(turnIndex));
       uActions.appendChild(editBtn);
@@ -1220,7 +1239,7 @@ function appendChatBubble(role, content, metaSummary = "", traceDetail = "", tri
 
   const regenBtn = document.createElement("button");
   regenBtn.type = "button";
-  regenBtn.className = "msg-action-btn";
+  regenBtn.className = "msg-action-btn msg-regen-btn";
   regenBtn.textContent = "Regenerate";
   regenBtn.hidden = turnIndex < 1;
   regenBtn.addEventListener("click", () => {
@@ -1287,7 +1306,7 @@ function appendChatBubble(role, content, metaSummary = "", traceDetail = "", tri
   if (triggerPrompt) {
     const arenaCompareBtn = document.createElement("button");
     arenaCompareBtn.type = "button";
-    arenaCompareBtn.className = "msg-action-btn";
+    arenaCompareBtn.className = "msg-action-btn msg-arena-btn";
     arenaCompareBtn.textContent = "Compare in Arena";
     arenaCompareBtn.addEventListener("click", () => {
       document.getElementById("prompt-input").value = triggerPrompt;
@@ -1504,6 +1523,7 @@ async function loadSession(sessionId) {
     }
 
     activeSessionId = sess.id;
+    activeSessionIsPublic = Boolean(sess.is_public);
     clearEditMode();
     document.getElementById("chat-system-prompt").value = sess.system_prompt || "";
     document.getElementById("chat-policy").value = sess.routing_policy || "balanced";
@@ -1521,6 +1541,7 @@ async function loadSession(sessionId) {
       feedback: m.feedback || null,
     }));
     renderChatThreadFromHistory();
+    updateShareButtons();
     setStatus("chat-status", "");
     refreshSessionsList();
   } catch (err) {
@@ -1544,11 +1565,13 @@ async function deleteSession(sessionId) {
 
 function resetChatUI() {
   activeSessionId = null;
+  activeSessionIsPublic = false;
   chatHistory = [];
   pendingAttachments = [];
   renderAttachmentsTray();
   clearEditMode();
   clearChatBubbles();
+  updateShareButtons();
   setStatus("chat-status", "");
 }
 
@@ -1777,6 +1800,7 @@ async function runChatTurn(opts = {}) {
 
     refreshSessionsList();
     checkHealth();
+    updateShareButtons();
   } catch (err) {
     if (err.name === "AbortError") {
       setStatus("chat-status", "Generation stopped.");
@@ -2690,6 +2714,404 @@ async function loadModels() {
   }
 }
 
+function bindLightDismiss(dialog) {
+  if (!dialog) return;
+  dialog.addEventListener("close", () => {
+    dialog.returnValue = "";
+  });
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    let downOutside = false;
+    const outsideRect = (el, x, y) => {
+      const r = el.getBoundingClientRect();
+      return x < r.left || x > r.right || y < r.top || y > r.bottom;
+    };
+    dialog.addEventListener("pointerdown", (ev) => {
+      downOutside = outsideRect(dialog, ev.clientX, ev.clientY);
+    });
+    dialog.addEventListener("pointerup", (ev) => {
+      if (downOutside && outsideRect(dialog, ev.clientX, ev.clientY)) {
+        dialog.close("dismiss");
+      }
+      downOutside = false;
+    });
+  }
+}
+
+function updateShareButtons() {
+  const shareBtn = document.getElementById("share-session-btn");
+  const unshareBtn = document.getElementById("unshare-session-btn");
+  const canShare = !isSharedViewerMode && Boolean(activeSessionId) && chatHistory.length > 0;
+  if (shareBtn) {
+    shareBtn.hidden = !canShare;
+    shareBtn.textContent = activeSessionIsPublic ? "Copy Share Link ✓" : "Share Link";
+  }
+  if (unshareBtn) {
+    unshareBtn.hidden = !(canShare && activeSessionIsPublic);
+  }
+}
+
+async function handleShareActiveSession() {
+  if (!activeSessionId) return;
+  setStatus("chat-status", "Creating shareable link...");
+  try {
+    const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(activeSessionId)}/share`, {
+      method: "POST",
+      headers: buildHeaders(false),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    activeSessionIsPublic = Boolean(data.is_public);
+    updateShareButtons();
+    const shareUrl = `${window.location.origin}/?share=${encodeURIComponent(data.share_token)}`;
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) copied = legacyCopy(shareUrl);
+    setStatus(
+      "chat-status",
+      copied ? `Share link copied to clipboard: ${shareUrl}` : `Share link ready: ${shareUrl}`,
+    );
+  } catch (err) {
+    setStatus("chat-status", `Share failed: ${err.message}`, true);
+  }
+}
+
+async function handleUnshareActiveSession() {
+  if (!activeSessionId) return;
+  try {
+    const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(activeSessionId)}/share`, {
+      method: "DELETE",
+      headers: buildHeaders(false),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    activeSessionIsPublic = false;
+    updateShareButtons();
+    setStatus("chat-status", "Public share link revoked.");
+  } catch (err) {
+    setStatus("chat-status", `Could not revoke link: ${err.message}`, true);
+  }
+}
+
+async function loadPublicSharedView(shareToken) {
+  try {
+    const res = await fetch(`${API_BASE}/sessions/public/${encodeURIComponent(shareToken)}`);
+    if (!res.ok) throw new Error(`Shared chat unavailable (HTTP ${res.status})`);
+    const data = await res.json();
+
+    isSharedViewerMode = true;
+    document.body.classList.add("shared-viewer-mode");
+    activeSessionId = null;
+    activeSessionIsPublic = false;
+    const composerDock = document.querySelector(".composer-dock");
+    if (composerDock) composerDock.hidden = true;
+    const sharedBanner = document.getElementById("shared-view-banner");
+    const sharedTitle = document.getElementById("shared-banner-title");
+    const sharedAuthor = document.getElementById("shared-banner-author");
+    if (sharedTitle) sharedTitle.textContent = data.title || "Shared Conversation";
+    if (sharedAuthor) sharedAuthor.textContent = `Shared by ${data.author_name || "QChat User"}`;
+    if (sharedBanner) sharedBanner.hidden = false;
+
+    activateTab(document.getElementById("tab-btn-chat"));
+    chatHistory = (data.messages || []).map((m) => ({
+      role: m.role,
+      content: m.content,
+      model_used: m.model_used || null,
+      strategy_used: m.strategy_used || "",
+      latency_ms: m.latency_ms || 0,
+      cost_estimate: m.cost_estimate || 0,
+    }));
+    renderChatThreadFromHistory();
+    updateShareButtons();
+    setStatus("chat-status", "");
+  } catch (err) {
+    isSharedViewerMode = false;
+    setStatus("chat-status", err.message, true);
+  }
+}
+
+function exitSharedViewerMode() {
+  isSharedViewerMode = false;
+  document.body.classList.remove("shared-viewer-mode");
+  const composerDock = document.querySelector(".composer-dock");
+  if (composerDock) composerDock.hidden = false;
+  const sharedBanner = document.getElementById("shared-view-banner");
+  if (sharedBanner) sharedBanner.hidden = true;
+  const url = new URL(window.location.href);
+  url.searchParams.delete("share");
+  window.history.replaceState({}, "", url.pathname + url.search);
+  resetChatUI();
+}
+
+/* ============================
+ * AUTH, PROFILE PERSONA & CLOUD KEY VAULT
+ * ============================ */
+function renderVaultKeysList() {
+  const container = document.getElementById("vault-keys-list");
+  if (!container) return;
+  clearElement(container);
+
+  const byProvider = new Map((authState.vault_keys || []).map((item) => [item.provider, item]));
+  for (const prov of VAULT_PROVIDERS) {
+    const info = byProvider.get(prov.id) || { provider: prov.id, configured: false, key_hint: null };
+    const row = document.createElement("div");
+    row.className = "vault-key-row";
+
+    const header = document.createElement("div");
+    header.className = "badge-row";
+    const nameEl = document.createElement("strong");
+    nameEl.textContent = prov.label;
+    const statusBadge = document.createElement("span");
+    statusBadge.className = `badge ${info.configured ? "ok" : ""}`;
+    statusBadge.textContent = info.configured ? `Saved (${info.key_hint || "••••"})` : "Not saved";
+    header.append(nameEl, statusBadge);
+
+    const inputRow = document.createElement("div");
+    inputRow.className = "key-input-row";
+    const input = document.createElement("input");
+    input.type = "password";
+    input.id = `vault-input-${prov.id}`;
+    input.placeholder = info.configured ? "Enter new key to rotate..." : prov.placeholder;
+    input.autocomplete = "off";
+    input.setAttribute("aria-label", `${prov.label} Vault API Key`);
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn-subtle btn-compact";
+    saveBtn.textContent = "Save";
+    saveBtn.addEventListener("click", async () => {
+      const val = input.value.trim();
+      if (!val) {
+        setStatus("profile-dialog-status", `Paste a ${prov.label} key first.`, true);
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        const res = await fetch(`${API_BASE}/auth/vault/keys`, {
+          method: "PUT",
+          headers: buildHeaders(true),
+          body: JSON.stringify({ keys: { [prov.id]: val } }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `HTTP ${res.status}`);
+        }
+        authState.vault_keys = await res.json();
+        input.value = "";
+        renderVaultKeysList();
+        await fetch(`${API_BASE}/models/providers/sync`, { method: "POST", headers: buildHeaders(false) }).catch(() => {});
+        await Promise.all([populateModelSelects(), checkHealth(), loadProvidersStatus()]);
+        setStatus("profile-dialog-status", `${prov.label} key encrypted and saved to your vault.`);
+      } catch (err) {
+        setStatus("profile-dialog-status", `Vault save failed: ${err.message}`, true);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    inputRow.append(input, saveBtn);
+    if (info.configured) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-ghost btn-compact";
+      delBtn.textContent = "Remove";
+      delBtn.addEventListener("click", async () => {
+        delBtn.disabled = true;
+        try {
+          const res = await fetch(`${API_BASE}/auth/vault/keys/${encodeURIComponent(prov.id)}`, {
+            method: "DELETE",
+            headers: buildHeaders(false),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          authState.vault_keys = (authState.vault_keys || []).map((k) =>
+            k.provider === prov.id ? { provider: prov.id, configured: false, key_hint: null, updated_at: null } : k,
+          );
+          renderVaultKeysList();
+          await Promise.all([populateModelSelects(), checkHealth(), loadProvidersStatus()]);
+          setStatus("profile-dialog-status", `${prov.label} key removed from vault.`);
+        } catch (err) {
+          setStatus("profile-dialog-status", `Remove failed: ${err.message}`, true);
+        } finally {
+          delBtn.disabled = false;
+        }
+      });
+      inputRow.appendChild(delBtn);
+    }
+
+    row.append(header, inputRow);
+    container.appendChild(row);
+  }
+}
+
+function hydrateProfileFormFromState() {
+  const user = authState.user;
+  if (!user) return;
+  const nameEl = document.getElementById("profile-name");
+  const aboutEl = document.getElementById("profile-about-me");
+  const styleEl = document.getElementById("profile-response-style");
+  const modelEl = document.getElementById("profile-preferred-model");
+  const policyEl = document.getElementById("profile-routing-policy");
+  const subEl = document.getElementById("profile-email-subtitle");
+
+  if (subEl) subEl.textContent = user.email || "";
+  if (nameEl) nameEl.value = user.name || "";
+  if (aboutEl) aboutEl.value = user.about_me || "";
+  if (styleEl) styleEl.value = user.response_style || "";
+  if (modelEl) modelEl.value = user.preferred_model || "";
+  if (policyEl) policyEl.value = user.routing_policy || "balanced";
+  renderVaultKeysList();
+}
+
+function applyAuthStateToUI() {
+  const avatar = document.getElementById("account-avatar");
+  const nameEl = document.getElementById("account-display-name");
+  const emailEl = document.getElementById("account-email-hint");
+  const pillEl = document.getElementById("account-pill-label");
+  const signedActions = document.getElementById("account-signed-actions");
+  const headerAccountBtn = document.getElementById("header-account-btn");
+  const dlgVaultHint = document.getElementById("dlg-vault-hint");
+  const googleBtn = document.getElementById("google-oauth-btn");
+  const googleHint = document.getElementById("google-oauth-hint");
+
+  const user = authState.authenticated ? authState.user : null;
+  if (user) {
+    const initial = (user.name || user.email || "U").trim().charAt(0).toUpperCase() || "U";
+    if (avatar) avatar.textContent = initial;
+    if (nameEl) nameEl.textContent = user.name || "Account";
+    if (emailEl) emailEl.textContent = user.email || "";
+    if (pillEl) pillEl.hidden = true;
+    if (signedActions) signedActions.hidden = false;
+    if (headerAccountBtn) headerAccountBtn.textContent = user.name || "Profile";
+    if (dlgVaultHint) dlgVaultHint.hidden = false;
+
+    if (!activeSessionId && !isSharedViewerMode) {
+      const chatPolicy = document.getElementById("chat-policy");
+      const chatModel = document.getElementById("chat-model");
+      if (chatPolicy && user.routing_policy) chatPolicy.value = user.routing_policy;
+      if (chatModel && user.preferred_model && cachedModels.some((m) => m.id === user.preferred_model)) {
+        chatModel.value = user.preferred_model;
+      }
+    }
+  } else {
+    if (avatar) avatar.textContent = "G";
+    if (nameEl) nameEl.textContent = "Guest Mode";
+    if (emailEl) emailEl.textContent = "Sign in to sync chats & keys";
+    if (pillEl) {
+      pillEl.hidden = false;
+      pillEl.textContent = "Sign In";
+    }
+    if (signedActions) signedActions.hidden = true;
+    if (headerAccountBtn) headerAccountBtn.textContent = "Sign In";
+    if (dlgVaultHint) dlgVaultHint.hidden = true;
+  }
+
+  if (googleBtn) googleBtn.hidden = !authState.google_oauth_enabled;
+  if (googleHint) googleHint.hidden = Boolean(authState.google_oauth_enabled);
+}
+
+async function fetchAuthState() {
+  try {
+    const res = await fetch(`${API_BASE}/auth/me`, { headers: buildHeaders(false) });
+    if (res.ok) {
+      authState = await res.json();
+    }
+  } catch {
+    authState = { authenticated: false, user: null, google_oauth_enabled: false, vault_keys: [] };
+  }
+  applyAuthStateToUI();
+  return authState;
+}
+
+async function syncCloudVaultKeysIfSignedIn(keysMap) {
+  if (!authState.authenticated) return false;
+  const payloadKeys = {};
+  for (const [k, v] of Object.entries(keysMap || {})) {
+    const cleaned = String(v || "").trim();
+    if (cleaned) payloadKeys[k] = cleaned;
+  }
+  if (Object.keys(payloadKeys).length === 0) return false;
+
+  const res = await fetch(`${API_BASE}/auth/vault/keys`, {
+    method: "PUT",
+    headers: buildHeaders(true),
+    body: JSON.stringify({ keys: payloadKeys }),
+  });
+  if (res.ok) {
+    authState.vault_keys = await res.json();
+    renderVaultKeysList();
+    return true;
+  }
+  return false;
+}
+
+async function refreshWorkspaceAfterAuthChange() {
+  resetChatUI();
+  await fetchAuthState();
+  const hasVault = (authState.vault_keys || []).some((k) => k.configured);
+  const hasByok = Object.values(BYOK_STORAGE_KEYS).some((cfg) => getByokValue(cfg.storage).trim());
+  if (hasVault || hasByok) {
+    await fetch(`${API_BASE}/models/providers/sync`, { method: "POST", headers: buildHeaders(false) }).catch(() => {});
+  }
+  await Promise.all([populateModelSelects(), loadTemplates(), refreshSessionsList(), checkHealth(), loadProvidersStatus()]);
+  applyAuthStateToUI();
+}
+
+function setAuthDialogMode(mode) {
+  authMode = mode === "register" ? "register" : "login";
+  const isReg = authMode === "register";
+  const title = document.getElementById("auth-dialog-title");
+  const nameWrap = document.getElementById("auth-name-field");
+  const submitBtn = document.getElementById("auth-submit-btn");
+  const passEl = document.getElementById("auth-password");
+  document.getElementById("auth-mode-login")?.setAttribute("aria-pressed", String(!isReg));
+  document.getElementById("auth-mode-register")?.setAttribute("aria-pressed", String(isReg));
+  if (title) title.textContent = isReg ? "Create Your QChat Account" : "Sign In to QChat";
+  if (nameWrap) nameWrap.hidden = !isReg;
+  if (submitBtn) submitBtn.textContent = isReg ? "Create Account" : "Sign In";
+  if (passEl) passEl.autocomplete = isReg ? "new-password" : "current-password";
+  setStatus("auth-dialog-status", "");
+}
+
+function openAuthDialog(mode = "login") {
+  const dlg = document.getElementById("auth-dialog");
+  if (!dlg || typeof dlg.showModal !== "function") return;
+  setAuthDialogMode(mode);
+  dlg.returnValue = "";
+  dlg.showModal();
+}
+
+function openProfileDialog() {
+  if (!authState.authenticated) {
+    openAuthDialog("login");
+    return;
+  }
+  const dlg = document.getElementById("profile-dialog");
+  if (!dlg || typeof dlg.showModal !== "function") return;
+  hydrateProfileFormFromState();
+  setStatus("profile-dialog-status", "");
+  dlg.returnValue = "";
+  dlg.showModal();
+}
+
+async function handleLogout() {
+  try {
+    await fetch(`${API_BASE}/auth/logout`, { method: "POST", headers: buildHeaders(false) });
+  } catch {
+    /* Non-fatal */
+  }
+  document.getElementById("profile-dialog")?.close("logout");
+  await refreshWorkspaceAfterAuthChange();
+  setStatus("chat-status", "Signed out (Guest Mode active).");
+}
+
 function syncByokInputsFromStorage() {
   const remember = shouldRememberByok();
   const remMain = document.getElementById("byok-remember-toggle");
@@ -2736,8 +3158,14 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  // Native Quick BYOK <dialog> + light-dismiss fallback
+  // Native Modals (<dialog>) + shared closedby fallback
   const keysDialog = document.getElementById("keys-quick-dialog");
+  const authDialog = document.getElementById("auth-dialog");
+  const profileDialog = document.getElementById("profile-dialog");
+  bindLightDismiss(keysDialog);
+  bindLightDismiss(authDialog);
+  bindLightDismiss(profileDialog);
+
   const openKeysQuickDialog = () => {
     if (!keysDialog || typeof keysDialog.showModal !== "function") {
       activateTab(document.getElementById("tab-btn-providers"));
@@ -2749,28 +3177,6 @@ document.addEventListener("DOMContentLoaded", () => {
     keysDialog.showModal();
   };
 
-  if (keysDialog) {
-    keysDialog.addEventListener("close", () => {
-      keysDialog.returnValue = "";
-    });
-    if (!("closedBy" in HTMLDialogElement.prototype)) {
-      let downOutside = false;
-      const outsideRect = (el, x, y) => {
-        const r = el.getBoundingClientRect();
-        return x < r.left || x > r.right || y < r.top || y > r.bottom;
-      };
-      keysDialog.addEventListener("pointerdown", (ev) => {
-        downOutside = outsideRect(keysDialog, ev.clientX, ev.clientY);
-      });
-      keysDialog.addEventListener("pointerup", (ev) => {
-        if (downOutside && outsideRect(keysDialog, ev.clientX, ev.clientY)) {
-          keysDialog.close("dismiss");
-        }
-        downOutside = false;
-      });
-    }
-  }
-
   document.getElementById("keys-dialog-close-btn")?.addEventListener("click", () => {
     keysDialog?.close("cancel");
   });
@@ -2778,6 +3184,100 @@ document.addEventListener("DOMContentLoaded", () => {
     keysDialog?.close("navigate");
     activateTab(document.getElementById("tab-btn-providers"));
   });
+
+  // Auth & Profile Dialog bindings
+  document.getElementById("auth-dialog-close-btn")?.addEventListener("click", () => authDialog?.close("cancel"));
+  document.getElementById("auth-guest-btn")?.addEventListener("click", () => authDialog?.close("guest"));
+  document.getElementById("auth-mode-login")?.addEventListener("click", () => setAuthDialogMode("login"));
+  document.getElementById("auth-mode-register")?.addEventListener("click", () => setAuthDialogMode("register"));
+  document.getElementById("profile-dialog-close-btn")?.addEventListener("click", () => profileDialog?.close("cancel"));
+  document.getElementById("profile-done-btn")?.addEventListener("click", () => profileDialog?.close("done"));
+
+  const handleOpenAccount = () => {
+    if (authState.authenticated) openProfileDialog();
+    else openAuthDialog("login");
+  };
+  document.getElementById("auth-open-btn")?.addEventListener("click", handleOpenAccount);
+  document.getElementById("header-account-btn")?.addEventListener("click", handleOpenAccount);
+  document.getElementById("profile-open-btn")?.addEventListener("click", openProfileDialog);
+  document.getElementById("logout-btn")?.addEventListener("click", handleLogout);
+  document.getElementById("profile-logout-btn")?.addEventListener("click", handleLogout);
+
+  document.getElementById("auth-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const email = (document.getElementById("auth-email")?.value || "").trim();
+    const password = document.getElementById("auth-password")?.value || "";
+    const name = (document.getElementById("auth-name")?.value || "").trim();
+    const submitBtn = document.getElementById("auth-submit-btn");
+
+    if (!email || !password) {
+      setStatus("auth-dialog-status", "Enter your email and password.", true);
+      return;
+    }
+    if (authMode === "register" && !name) {
+      setStatus("auth-dialog-status", "Enter a display name for your account.", true);
+      return;
+    }
+
+    if (submitBtn) submitBtn.disabled = true;
+    setStatus("auth-dialog-status", authMode === "register" ? "Creating account..." : "Signing in...");
+    try {
+      const endpoint = authMode === "register" ? `${API_BASE}/auth/register` : `${API_BASE}/auth/login`;
+      const payload = authMode === "register" ? { email, name, password } : { email, password };
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: buildHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+
+      authState = data;
+      document.getElementById("auth-password").value = "";
+      authDialog?.close("authenticated");
+      await refreshWorkspaceAfterAuthChange();
+      setStatus("chat-status", `Signed in as ${authState.user?.name || email}.`);
+    } catch (err) {
+      setStatus("auth-dialog-status", err.message || "Authentication failed.", true);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  document.getElementById("profile-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = (document.getElementById("profile-name")?.value || "").trim();
+    if (!name) {
+      setStatus("profile-dialog-status", "Display name is required.", true);
+      return;
+    }
+    setStatus("profile-dialog-status", "Saving profile...");
+    try {
+      const payload = {
+        name,
+        about_me: document.getElementById("profile-about-me")?.value || "",
+        response_style: document.getElementById("profile-response-style")?.value || "",
+        preferred_model: document.getElementById("profile-preferred-model")?.value || null,
+        routing_policy: document.getElementById("profile-routing-policy")?.value || "balanced",
+      };
+      const res = await fetch(`${API_BASE}/auth/profile`, {
+        method: "PATCH",
+        headers: buildHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      authState.user = data;
+      applyAuthStateToUI();
+      setStatus("profile-dialog-status", "Profile & persona preferences saved.");
+    } catch (err) {
+      setStatus("profile-dialog-status", `Save failed: ${err.message}`, true);
+    }
+  });
+
+  document.getElementById("share-session-btn")?.addEventListener("click", handleShareActiveSession);
+  document.getElementById("unshare-session-btn")?.addEventListener("click", handleUnshareActiveSession);
+  document.getElementById("shared-new-chat-btn")?.addEventListener("click", exitSharedViewerMode);
 
   // Theme & Demo / Provider shortcut CTA bindings
   document.getElementById("theme-toggle-btn")?.addEventListener("click", toggleColorScheme);
@@ -2870,32 +3370,38 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  document.getElementById("byok-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
-      const el = document.getElementById(cfg.inputId);
-      if (el) setByokValue(cfg.storage, el.value.trim());
+  function collectByokFromIds(providerIdMap) {
+    const collected = {};
+    for (const [provider, cfg] of Object.entries(BYOK_STORAGE_KEYS)) {
+      const targetId = providerIdMap ? providerIdMap[provider] : cfg.inputId;
+      const el = document.getElementById(targetId);
+      if (el) {
+        const val = el.value.trim();
+        setByokValue(cfg.storage, val);
+        if (val) collected[provider] = val;
+      }
     }
     syncByokInputsFromStorage();
+    return collected;
+  }
+
+  document.getElementById("byok-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const collected = collectByokFromIds(null);
+    await syncCloudVaultKeysIfSignedIn(collected);
     await syncAndVerifyAllKeys("providers-status");
   });
 
   document.getElementById("verify-all-keys-btn")?.addEventListener("click", async () => {
-    for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
-      const el = document.getElementById(cfg.inputId);
-      if (el) setByokValue(cfg.storage, el.value.trim());
-    }
-    syncByokInputsFromStorage();
+    const collected = collectByokFromIds(null);
+    await syncCloudVaultKeysIfSignedIn(collected);
     await syncAndVerifyAllKeys("providers-status");
   });
 
   document.getElementById("keys-dialog-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    for (const [provider, cfg] of Object.entries(BYOK_STORAGE_KEYS)) {
-      const el = document.getElementById(DLG_BYOK_INPUTS[provider]);
-      if (el) setByokValue(cfg.storage, el.value.trim());
-    }
-    syncByokInputsFromStorage();
+    const collected = collectByokFromIds(DLG_BYOK_INPUTS);
+    await syncCloudVaultKeysIfSignedIn(collected);
     const syncRes = await syncAndVerifyAllKeys("dialog-keys-status");
     const allOk = !syncRes?.results?.some((r) => !r.ok);
     if (allOk) {
@@ -3069,23 +3575,74 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("models-search").addEventListener("input", renderModelsGrid);
   document.getElementById("models-provider-filter").addEventListener("change", renderModelsGrid);
 
-  // Bootstrap protected resources once health confirms whether API key is needed
-  checkHealth().then((health) => {
+  // Bootstrap auth state + protected resources once health confirms whether API key is needed
+  const urlParams = new URLSearchParams(window.location.search);
+  const shareTokenParam = urlParams.get("share");
+  const authErrorParam = urlParams.get("auth_error");
+  if (authErrorParam) {
+    urlParams.delete("auth_error");
+    const nextSearch = urlParams.toString();
+    window.history.replaceState({}, "", window.location.pathname + (nextSearch ? `?${nextSearch}` : ""));
+  }
+
+  Promise.all([checkHealth(), fetchAuthState()]).then(async ([health]) => {
     if (health?.auth_required && !getStoredApiKey().trim()) {
       setStatus("chat-status", "Enter X-API-Key in the top bar to authenticate.");
       setStatus("form-status", "Enter X-API-Key in the top bar to authenticate.");
       return;
     }
     const hasByok = Object.values(BYOK_STORAGE_KEYS).some((cfg) => getByokValue(cfg.storage).trim());
+    const hasVault = (authState.vault_keys || []).some((k) => k.configured);
     const hasServerLive = Array.isArray(health?.live_providers) && health.live_providers.length > 0;
-    if (hasByok || hasServerLive) {
-      fetch(`${API_BASE}/models/providers/sync`, { method: "POST", headers: buildHeaders(false) })
-        .then(() => populateModelSelects())
-        .catch(() => populateModelSelects());
-    } else {
-      populateModelSelects();
+    if (hasByok || hasVault || hasServerLive) {
+      await fetch(`${API_BASE}/models/providers/sync`, { method: "POST", headers: buildHeaders(false) }).catch(() => {});
     }
+    await populateModelSelects();
+    applyAuthStateToUI();
+    await checkHealth();
     loadTemplates();
     refreshSessionsList();
+    if (shareTokenParam) {
+      await loadPublicSharedView(shareTokenParam);
+    } else if (authErrorParam) {
+      openAuthDialog("login");
+      setStatus("auth-dialog-status", `Google sign-in failed: ${authErrorParam}`, true);
+    }
   });
+
+  // Progressive Web App (PWA) installability & static app-shell registration
+  let deferredInstallPrompt = null;
+  const installBtn = document.getElementById("install-app-btn");
+  const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+  if (installBtn && !isStandalone) {
+    window.addEventListener("beforeinstallprompt", (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      installBtn.hidden = false;
+    });
+    installBtn.addEventListener("click", async () => {
+      if (!deferredInstallPrompt) return;
+      installBtn.disabled = true;
+      try {
+        await deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice;
+        if (choice?.outcome === "accepted") {
+          installBtn.hidden = true;
+        }
+      } catch {
+        /* Browser declined install prompt */
+      } finally {
+        deferredInstallPrompt = null;
+        installBtn.disabled = false;
+      }
+    });
+    window.addEventListener("appinstalled", () => {
+      deferredInstallPrompt = null;
+      installBtn.hidden = true;
+    });
+  }
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
 });

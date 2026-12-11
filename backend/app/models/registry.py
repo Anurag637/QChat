@@ -22,6 +22,7 @@ class ModelSpec:
     is_custom: bool = False
     is_local_discovered: bool = False
     base_url: Optional[str] = None
+    owner_user_id: Optional[str] = None
 
 
 _DEFAULT_MODELS: List[ModelSpec] = [

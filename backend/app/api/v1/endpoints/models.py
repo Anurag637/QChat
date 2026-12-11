@@ -1,11 +1,17 @@
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.api.deps import extract_provider_keys, get_circuits, get_providers
+from backend.app.api.deps import (
+    get_circuits,
+    get_optional_current_user,
+    get_providers,
+    resolve_effective_provider_keys,
+)
 from backend.app.core.config import get_settings
 from backend.app.core.security import require_api_key
+from backend.app.db.models import User
 from backend.app.db.session import get_db
 from backend.app.models.registry import ModelSpec, model_registry
 from backend.app.providers.local import LocalProvider, discover_local_models
@@ -48,15 +54,25 @@ def _spec_to_info(m: ModelSpec, request: Request) -> ModelInfo:
     )
 
 
+def _visible_models_for_user(user_id: Optional[str]) -> List[ModelSpec]:
+    return [
+        m
+        for m in model_registry.list_models()
+        if not (m.is_custom and m.owner_user_id is not None and m.owner_user_id != user_id)
+    ]
+
+
 @router.get("", response_model=List[ModelInfo])
 async def list_models(
     request: Request,
     db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ) -> List[ModelInfo]:
-    """List all built-in, custom, and discovered local models."""
-    await CustomModelService.sync_from_db(db)
-    return [_spec_to_info(m, request) for m in model_registry.list_models()]
+    """List all built-in, user-owned custom, and discovered local models."""
+    uid = user.id if user else None
+    await CustomModelService.sync_from_db(db, user_id=uid)
+    return [_spec_to_info(m, request) for m in _visible_models_for_user(uid)]
 
 
 @router.get("/providers", response_model=List[ProviderStatusItem])
@@ -64,13 +80,15 @@ async def list_providers_status(
     request: Request,
     db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ) -> List[ProviderStatusItem]:
     """Report configuration and active status for all 5 providers."""
-    await CustomModelService.sync_from_db(db)
+    uid = user.id if user else None
+    await CustomModelService.sync_from_db(db, user_id=uid)
     settings = get_settings()
     providers = get_providers(request)
-    byok = extract_provider_keys(request)
-    models = model_registry.list_models()
+    byok = await resolve_effective_provider_keys(request, db, user)
+    models = _visible_models_for_user(uid)
 
     hints = {
         "google": "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -126,9 +144,10 @@ async def create_custom_model(
     request: Request,
     db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ) -> ModelInfo:
     """Register a custom model for Google, Groq, OpenRouter, Hugging Face, or Local."""
-    spec = await CustomModelService(db).register_custom_model(payload)
+    spec = await CustomModelService(db, user_id=user.id if user else None).register_custom_model(payload)
     return _spec_to_info(spec, request)
 
 
@@ -137,23 +156,26 @@ async def delete_custom_model(
     model_id: str,
     db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ) -> None:
     """Delete a user-registered custom model."""
-    await CustomModelService(db).delete_custom_model(model_id)
+    await CustomModelService(db, user_id=user.id if user else None).delete_custom_model(model_id)
 
 
 @router.post("/providers/test", response_model=ProviderTestResponse)
 async def test_provider_credentials(
     payload: ProviderTestRequest,
     request: Request,
+    db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ) -> ProviderTestResponse:
-    """Verify server or BYOK credentials for a cloud provider against its official endpoint."""
+    """Verify server, vault, or BYOK credentials for a cloud provider against its official endpoint."""
     providers = get_providers(request)
     provider = providers.get(payload.provider)
     if provider is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Provider not found.")
-    byok = extract_provider_keys(request)
+    byok = await resolve_effective_provider_keys(request, db, user)
     ok, msg = await provider.check_credentials(api_key_override=byok.get(payload.provider))
     return ProviderTestResponse(provider=payload.provider, ok=ok, message=msg)
 
@@ -163,10 +185,13 @@ async def sync_providers_catalog(
     request: Request,
     db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ) -> ProviderSyncResponse:
     """Verify all active cloud API keys in parallel and sync accessible live model catalogs."""
-    await CustomModelService.sync_from_db(db)
-    data = await sync_all_live_providers(get_providers(request), extract_provider_keys(request))
+    uid = user.id if user else None
+    await CustomModelService.sync_from_db(db, user_id=uid)
+    byok = await resolve_effective_provider_keys(request, db, user)
+    data = await sync_all_live_providers(get_providers(request), byok)
     return ProviderSyncResponse(
         synced_providers=data["synced_providers"],
         total_models=data["total_models"],

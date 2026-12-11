@@ -1,10 +1,10 @@
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Optional
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -64,8 +64,9 @@ _BUILTIN_TEMPLATES = [
 class TemplateService:
     """Manages reusable parameterized prompt templates."""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession, user_id: Optional[str] = None):
         self.db = db
+        self.user_id = user_id
 
     @staticmethod
     async def seed_defaults(db: AsyncSession) -> None:
@@ -95,14 +96,28 @@ class TemplateService:
                 await db.rollback()
 
     async def list_templates(self) -> List[PromptTemplateResponse]:
+        owner_filter = (
+            or_(PromptTemplate.is_builtin.is_(True), PromptTemplate.user_id == self.user_id)
+            if self.user_id
+            else or_(PromptTemplate.is_builtin.is_(True), PromptTemplate.user_id.is_(None))
+        )
         rows = (
-            await self.db.execute(select(PromptTemplate).order_by(PromptTemplate.is_builtin.desc(), PromptTemplate.name))
+            await self.db.execute(
+                select(PromptTemplate).where(owner_filter).order_by(PromptTemplate.is_builtin.desc(), PromptTemplate.name)
+            )
         ).scalars().all()
         return [self._to_response(r) for r in rows]
 
     async def create_template(self, payload: PromptTemplateCreateRequest) -> PromptTemplateResponse:
+        owner_filter = (
+            or_(PromptTemplate.is_builtin.is_(True), PromptTemplate.user_id == self.user_id)
+            if self.user_id
+            else or_(PromptTemplate.is_builtin.is_(True), PromptTemplate.user_id.is_(None))
+        )
         dup = (
-            await self.db.execute(select(PromptTemplate).where(PromptTemplate.name == payload.name.strip()))
+            await self.db.execute(
+                select(PromptTemplate).where(PromptTemplate.name == payload.name.strip(), owner_filter)
+            )
         ).scalar_one_or_none()
         if dup is not None:
             raise HTTPException(
@@ -112,6 +127,7 @@ class TemplateService:
 
         tpl = PromptTemplate(
             id=f"tpl-{uuid.uuid4().hex[:10]}",
+            user_id=self.user_id,
             name=payload.name.strip(),
             category=payload.category.strip(),
             description=payload.description.strip(),
@@ -131,6 +147,8 @@ class TemplateService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found.")
         if tpl.is_builtin:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Built-in templates cannot be deleted.")
+        if tpl.user_id != self.user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found.")
         await self.db.delete(tpl)
         await self.db.commit()
 

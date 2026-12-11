@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Optional
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.db.models import CustomModel
@@ -14,17 +14,23 @@ from backend.app.schemas.model import CustomModelCreateRequest
 class CustomModelService:
     """Persists user-defined models (Google, Groq, OpenRouter, HF, Local) in SQLite and ModelRegistry."""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession, user_id: Optional[str] = None):
         self.db = db
+        self.user_id = user_id
 
     @staticmethod
-    async def load_from_db(db: AsyncSession) -> None:
-        await CustomModelService.sync_from_db(db)
+    async def load_from_db(db: AsyncSession, user_id: Optional[str] = None) -> None:
+        await CustomModelService.sync_from_db(db, user_id=user_id)
 
     @staticmethod
-    async def sync_from_db(db: AsyncSession) -> None:
-        """Synchronize in-memory custom models with persisted DB records across instances."""
-        rows = (await db.execute(select(CustomModel))).scalars().all()
+    async def sync_from_db(db: AsyncSession, user_id: Optional[str] = None) -> None:
+        """Synchronize in-memory custom models with persisted DB records scoped cleanly by owner."""
+        owner_filter = (
+            or_(CustomModel.user_id == user_id, CustomModel.user_id.is_(None))
+            if user_id
+            else CustomModel.user_id.is_(None)
+        )
+        rows = (await db.execute(select(CustomModel).where(owner_filter))).scalars().all()
         db_ids = {row.id for row in rows}
         for existing in model_registry.list_models():
             if existing.is_custom and existing.id not in db_ids:
@@ -45,6 +51,7 @@ class CustomModelService:
                     supports_reasoning=bool(row.supports_reasoning),
                     is_custom=True,
                     base_url=row.base_url,
+                    owner_user_id=row.user_id,
                 )
             )
 
@@ -83,6 +90,7 @@ class CustomModelService:
 
         row = CustomModel(
             id=canonical_id,
+            user_id=self.user_id,
             provider=payload.provider,
             provider_model_id=raw_model_id,
             display_name=display,
@@ -112,13 +120,14 @@ class CustomModelService:
             supports_reasoning=payload.supports_reasoning,
             is_custom=True,
             base_url=validated_base_url,
+            owner_user_id=self.user_id,
         )
         model_registry.register(spec)
         return spec
 
     async def delete_custom_model(self, model_id: str) -> None:
         row = await self.db.get(CustomModel, model_id)
-        if row is None:
+        if row is None or row.user_id != self.user_id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Custom model not found (built-in models cannot be deleted).",

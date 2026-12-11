@@ -122,10 +122,35 @@ async def _seed_initial_data() -> None:
 def _run_schema_migrations(sync_conn) -> None:
     """Apply safe additive column migrations to existing databases."""
     inspector = inspect(sync_conn)
+    bool_false_default = "FALSE" if sync_conn.dialect.name == "postgresql" else "0"
+
     if inspector.has_table("inference_logs"):
         cols = {c["name"] for c in inspector.get_columns("inference_logs")}
         if "feedback" not in cols:
             sync_conn.execute(text("ALTER TABLE inference_logs ADD COLUMN feedback VARCHAR(16)"))
+        if "user_id" not in cols:
+            sync_conn.execute(text("ALTER TABLE inference_logs ADD COLUMN user_id VARCHAR(64)"))
+
+    if inspector.has_table("chat_sessions"):
+        cols = {c["name"] for c in inspector.get_columns("chat_sessions")}
+        if "user_id" not in cols:
+            sync_conn.execute(text("ALTER TABLE chat_sessions ADD COLUMN user_id VARCHAR(64)"))
+        if "share_token" not in cols:
+            sync_conn.execute(text("ALTER TABLE chat_sessions ADD COLUMN share_token VARCHAR(64)"))
+        if "is_public" not in cols:
+            sync_conn.execute(
+                text(f"ALTER TABLE chat_sessions ADD COLUMN is_public BOOLEAN NOT NULL DEFAULT {bool_false_default}")
+            )
+
+    if inspector.has_table("prompt_templates"):
+        cols = {c["name"] for c in inspector.get_columns("prompt_templates")}
+        if "user_id" not in cols:
+            sync_conn.execute(text("ALTER TABLE prompt_templates ADD COLUMN user_id VARCHAR(64)"))
+
+    if inspector.has_table("custom_models"):
+        cols = {c["name"] for c in inspector.get_columns("custom_models")}
+        if "user_id" not in cols:
+            sync_conn.execute(text("ALTER TABLE custom_models ADD COLUMN user_id VARCHAR(64)"))
 
 
 async def ensure_schema_ready(database_url: Optional[str] = None) -> None:

@@ -23,13 +23,18 @@ from backend.app.schemas.metrics import (
 class MonitoringService:
     """Computes SQL-aggregated metrics, throughput, daily spend, Prometheus output, and log exports."""
 
-    def __init__(self, db: AsyncSession, circuits: Optional[CircuitBreakerRegistry] = None):
+    def __init__(self, db: AsyncSession, circuits: Optional[CircuitBreakerRegistry] = None, user_id: Optional[str] = None):
         self.db = db
         self.circuits = circuits or CircuitBreakerRegistry()
+        self.user_id = user_id
+
+    def _owner_filter(self):
+        return InferenceLog.user_id == self.user_id if self.user_id else InferenceLog.user_id.is_(None)
 
     async def get_system_metrics(self) -> MetricsResponse:
         settings = get_settings()
-        daily_spend = await get_daily_spend(self.db)
+        daily_spend = await get_daily_spend(self.db, user_id=self.user_id)
+        owner_cond = self._owner_filter()
         circuit_states = {
             m.id: CircuitStatusSchema(
                 model_id=m.id,
@@ -54,7 +59,7 @@ class MonitoringService:
             func.coalesce(func.sum(InferenceLog.cost_estimate), 0.0).label("total_cost"),
             func.coalesce(func.sum(case((InferenceLog.feedback == "up", 1), else_=0)), 0).label("fb_up"),
             func.coalesce(func.sum(case((InferenceLog.feedback == "down", 1), else_=0)), 0).label("fb_down"),
-        )
+        ).where(owner_cond)
         summary_row = (await self.db.execute(summary_stmt)).one()
 
         total = int(summary_row.total or 0)
@@ -90,7 +95,9 @@ class MonitoringService:
         fb_total = fb_up + fb_down
         fb_rate = round(fb_up / fb_total, 4) if fb_total > 0 else None
 
-        latencies_stmt = select(InferenceLog.latency_ms).order_by(InferenceLog.id.desc()).limit(500)
+        latencies_stmt = (
+            select(InferenceLog.latency_ms).where(owner_cond).order_by(InferenceLog.id.desc()).limit(500)
+        )
         latencies = sorted(float(v or 0.0) for v in (await self.db.execute(latencies_stmt)).scalars().all())
         p50 = self._percentile(latencies, 50)
         p95 = self._percentile(latencies, 95)
@@ -104,6 +111,7 @@ class MonitoringService:
                 func.coalesce(func.avg(InferenceLog.tokens_per_second), 0.0).label("avg_tps"),
                 func.coalesce(func.sum(InferenceLog.cost_estimate), 0.0).label("total_cost"),
             )
+            .where(owner_cond)
             .group_by(InferenceLog.selected_model)
             .order_by(func.count(InferenceLog.id).desc())
         )
@@ -119,7 +127,7 @@ class MonitoringService:
             for row in per_model_rows
         }
 
-        recent_stmt = select(InferenceLog).order_by(InferenceLog.id.desc()).limit(15)
+        recent_stmt = select(InferenceLog).where(owner_cond).order_by(InferenceLog.id.desc()).limit(15)
         recent_rows = (await self.db.execute(recent_stmt)).scalars().all()
         recent_requests = [
             RecentRequestLog(
@@ -164,8 +172,9 @@ class MonitoringService:
         )
 
     @staticmethod
-    async def get_telemetry_hints(db: AsyncSession) -> Dict[str, Dict[str, float]]:
+    async def get_telemetry_hints(db: AsyncSession, user_id: Optional[str] = None) -> Dict[str, Dict[str, float]]:
         """Aggregate empirical avg latency and net user feedback score per model for SmartRouter."""
+        owner_cond = InferenceLog.user_id == user_id if user_id else InferenceLog.user_id.is_(None)
         stmt = (
             select(
                 InferenceLog.selected_model.label("model"),
@@ -173,7 +182,7 @@ class MonitoringService:
                 func.coalesce(func.sum(case((InferenceLog.feedback == "up", 1), else_=0)), 0).label("up_cnt"),
                 func.coalesce(func.sum(case((InferenceLog.feedback == "down", 1), else_=0)), 0).label("down_cnt"),
             )
-            .where(InferenceLog.status == "success")
+            .where(InferenceLog.status == "success", owner_cond)
             .group_by(InferenceLog.selected_model)
         )
         rows = (await db.execute(stmt)).all()
@@ -218,7 +227,7 @@ class MonitoringService:
         return "\n".join(lines) + "\n"
 
     async def export_logs(self, fmt: str = "json", limit: int = 500) -> str:
-        stmt = select(InferenceLog).order_by(InferenceLog.id.desc()).limit(limit)
+        stmt = select(InferenceLog).where(self._owner_filter()).order_by(InferenceLog.id.desc()).limit(limit)
         rows = (await self.db.execute(stmt)).scalars().all()
 
         records = [

@@ -1,3 +1,4 @@
+import hashlib
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -29,6 +30,14 @@ class Settings(BaseSettings):
     API_KEY: Optional[str] = None
     API_KEYS: Optional[str] = None
     ALLOW_CLIENT_PROVIDER_KEYS: bool = True
+
+    # User Authentication, Sessions & Encrypted Cloud Vault
+    AUTH_SECRET: Optional[str] = None
+    SESSION_COOKIE_NAME: str = "qchat_session"
+    SESSION_TTL_SECONDS: int = 1209600  # 14 days
+    GOOGLE_OAUTH_CLIENT_ID: Optional[str] = None
+    GOOGLE_OAUTH_CLIENT_SECRET: Optional[str] = None
+    GOOGLE_OAUTH_REDIRECT_URI: Optional[str] = None
 
     # Upstream Cloud Provider API Keys (unset => simulated mock fallback unless BYOK header supplied)
     GOOGLE_API_KEY: Optional[str] = None
@@ -94,6 +103,18 @@ class Settings(BaseSettings):
     @property
     def resolved_google_api_key(self) -> Optional[str]:
         return (self.GOOGLE_API_KEY or self.GEMINI_API_KEY or "").strip() or None
+
+    @property
+    def resolved_auth_secret(self) -> str:
+        raw = (self.AUTH_SECRET or "").strip()
+        if raw:
+            return raw
+        seed = f"qchat-auth:{self.APP_NAME}:{self.resolved_database_url}"
+        return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+    @property
+    def google_oauth_enabled(self) -> bool:
+        return bool((self.GOOGLE_OAUTH_CLIENT_ID or "").strip() and (self.GOOGLE_OAUTH_CLIENT_SECRET or "").strip())
 
     @property
     def resolved_database_url(self) -> str:

@@ -1,11 +1,18 @@
 import time
+from typing import Optional
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.api.deps import extract_provider_keys, get_circuits, get_providers
+from backend.app.api.deps import (
+    get_circuits,
+    get_optional_current_user,
+    get_providers,
+    resolve_effective_provider_keys,
+)
 from backend.app.core.security import require_api_key
+from backend.app.db.models import User
 from backend.app.db.session import get_db
 from backend.app.models.registry import model_registry
 from backend.app.resilience.rate_limiter import enforce_rate_limit
@@ -18,13 +25,25 @@ from backend.app.schemas.openai import (
     OpenAIUsage,
 )
 from backend.app.services.chat_service import ChatService
+from backend.app.services.model_service import CustomModelService
 
 openai_router = APIRouter(prefix="/v1", tags=["OpenAI-Compatible"])
 
 
 @openai_router.get("/models")
-async def openai_list_models(_: str | None = Depends(require_api_key)) -> dict:
+async def openai_list_models(
+    db: AsyncSession = Depends(get_db),
+    _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
+) -> dict:
     """OpenAI SDK compatible model list endpoint."""
+    uid = user.id if user else None
+    await CustomModelService.sync_from_db(db, user_id=uid)
+    visible = [
+        m
+        for m in model_registry.list_models()
+        if not (m.is_custom and m.owner_user_id is not None and m.owner_user_id != uid)
+    ]
     return {
         "object": "list",
         "data": [
@@ -34,7 +53,7 @@ async def openai_list_models(_: str | None = Depends(require_api_key)) -> dict:
                 "created": 1735689600,
                 "owned_by": m.provider,
             }
-            for m in model_registry.list_models()
+            for m in visible
         ],
     }
 
@@ -48,6 +67,7 @@ async def openai_chat_completions(
     request: Request,
     db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ):
     """Drop-in OpenAI SDK compatible `/v1/chat/completions` supporting `model="auto"` smart routing."""
     preferred_model = None if payload.model in ("", "auto", "qchat-auto") else payload.model
@@ -58,11 +78,13 @@ async def openai_chat_completions(
         temperature=payload.temperature,
         stream=payload.stream,
     )
+    provider_keys = await resolve_effective_provider_keys(request, db, user)
     service = ChatService(
         db=db,
         providers=get_providers(request),
         circuits=get_circuits(request),
-        provider_keys=extract_provider_keys(request),
+        provider_keys=provider_keys,
+        user=user,
     )
 
     if payload.stream:

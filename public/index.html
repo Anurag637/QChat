@@ -4,10 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d1117">
   <script src="theme.js"></script>
   <title>QChat | Multi-Provider &amp; Local LLM Harness</title>
   <meta name="description" content="QChat v3.1 Smart LLM Harness — route, stream, compare, and inspect Google Gemini, Groq, OpenRouter, Hugging Face, and local models.">
+  <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="apple-touch-icon" href="icon-192.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -85,6 +89,21 @@
       </div>
 
       <div class="sidebar-footer">
+        <div id="account-dock" class="account-dock">
+          <button type="button" id="auth-open-btn" class="account-card-btn">
+            <span id="account-avatar" class="account-avatar" aria-hidden="true">G</span>
+            <span class="keys-dock-text">
+              <strong id="account-display-name">Guest Mode</strong>
+              <span id="account-email-hint" class="keys-hint">Sign in to sync chats &amp; keys</span>
+            </span>
+            <span id="account-pill-label" class="account-action-pill">Sign In</span>
+          </button>
+          <div id="account-signed-actions" class="account-signed-actions" hidden>
+            <button type="button" id="profile-open-btn" class="btn-subtle btn-compact">Persona &amp; Vault</button>
+            <button type="button" id="logout-btn" class="btn-ghost btn-compact">Sign Out</button>
+          </div>
+        </div>
+
         <button type="button" id="footer-keys-btn" class="keys-dock-btn">
           <span class="keys-dock-text">
             <strong>Provider Keys</strong>
@@ -144,16 +163,30 @@
             >
           </form>
 
+          <button type="button" id="share-session-btn" class="btn-subtle btn-compact" hidden>Share Link</button>
+          <button type="button" id="unshare-session-btn" class="btn-ghost btn-compact" hidden>Unshare</button>
+          <button type="button" id="install-app-btn" class="btn-subtle btn-compact install-app-btn" hidden>Install App</button>
+
           <button type="button" id="demo-cta-btn" class="header-cta-pill" hidden>
             <span class="dot-amber" aria-hidden="true"></span>
             <span>Demo Mode · Add API Keys</span>
           </button>
+
+          <button type="button" id="header-account-btn" class="btn-subtle btn-compact header-account-btn">Sign In</button>
         </div>
       </header>
 
       <!-- ===================== VIEW 1: CHAT STUDIO ===================== -->
       <section role="tabpanel" id="panel-chat" aria-labelledby="tab-btn-chat" class="chat-view" tabindex="0">
         <div id="chat-thread" class="chat-thread" aria-live="polite">
+          <div id="shared-view-banner" class="shared-view-banner" hidden>
+            <div class="shared-banner-meta">
+              <strong id="shared-banner-title">Shared Conversation</strong>
+              <span id="shared-banner-author" class="hint"></span>
+            </div>
+            <button type="button" id="shared-new-chat-btn" class="btn-accent btn-compact">Start Your Own Chat</button>
+          </div>
+
           <div id="chat-empty" class="chat-hero">
             <div class="hero-badge">
               <img src="favicon.svg" width="44" height="44" alt="" aria-hidden="true">
@@ -839,6 +872,7 @@
         <input type="checkbox" id="dlg-remember-toggle">
         <span>Remember keys on this browser (localStorage)</span>
       </label>
+      <p id="dlg-vault-hint" class="hint" hidden>Signed in: keys saved here are also encrypted in your Cloud Key Vault.</p>
 
       <div class="dialog-footer">
         <button type="button" id="dialog-open-full-providers" class="btn-ghost btn-compact">Local &amp; Custom Models →</button>
@@ -848,6 +882,131 @@
         </div>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="auth-dialog" class="keys-dialog auth-dialog" closedby="any" aria-labelledby="auth-dialog-title">
+    <div class="dialog-surface">
+      <div class="dialog-header">
+        <div>
+          <h1 id="auth-dialog-title">Sign In to QChat</h1>
+          <p class="hint">Save chats privately across devices, customize your persona, and encrypt API keys.</p>
+        </div>
+        <button type="button" id="auth-dialog-close-btn" class="icon-btn" aria-label="Close dialog">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="auth-mode-switch" role="group" aria-label="Authentication mode">
+        <button type="button" id="auth-mode-login" class="auth-mode-btn" aria-pressed="true">Sign In</button>
+        <button type="button" id="auth-mode-register" class="auth-mode-btn" aria-pressed="false">Create Account</button>
+      </div>
+
+      <div id="auth-dialog-status" class="form-status" role="status" aria-live="polite"></div>
+
+      <a id="google-oauth-btn" href="/api/v1/auth/google/login" class="btn-subtle google-oauth-btn" hidden>
+        <span>Continue with Google</span>
+      </a>
+      <p id="google-oauth-hint" class="hint" hidden>Google Sign-In is optional and can be enabled via server environment variables.</p>
+
+      <form id="auth-form" class="nested-form" novalidate>
+        <div id="auth-name-field" class="field" hidden>
+          <label for="auth-name">Display Name</label>
+          <input type="text" id="auth-name" name="name" placeholder="Your name" autocomplete="name" maxlength="120">
+        </div>
+
+        <div class="field">
+          <label for="auth-email">Email</label>
+          <input type="email" id="auth-email" name="email" placeholder="you@example.com" autocomplete="email" autofocus required>
+        </div>
+
+        <div class="field">
+          <label for="auth-password">Password</label>
+          <input type="password" id="auth-password" name="password" placeholder="Minimum 8 characters" autocomplete="current-password" minlength="8" required>
+        </div>
+
+        <div class="dialog-footer">
+          <button type="button" id="auth-guest-btn" class="btn-ghost btn-compact">Continue as Guest</button>
+          <button type="submit" id="auth-submit-btn" class="btn-accent btn-compact">Sign In</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="profile-dialog" class="keys-dialog profile-dialog" closedby="any" aria-labelledby="profile-dialog-title">
+    <div class="dialog-surface">
+      <div class="dialog-header">
+        <div>
+          <h1 id="profile-dialog-title">Profile, Persona &amp; Key Vault</h1>
+          <p id="profile-email-subtitle" class="hint"></p>
+        </div>
+        <button type="button" id="profile-dialog-close-btn" class="icon-btn" aria-label="Close dialog">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="profile-dialog-status" class="form-status" role="status" aria-live="polite"></div>
+
+      <div class="profile-dialog-body">
+        <form id="profile-form" class="nested-form" novalidate>
+          <div class="field">
+            <label for="profile-name">Display Name</label>
+            <input type="text" id="profile-name" name="name" maxlength="120" autofocus required>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="profile-preferred-model">Default Model</label>
+              <select id="profile-preferred-model" name="preferred_model">
+                <option value="">Auto-Route (Smart Router)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="profile-routing-policy">Default Policy</label>
+              <select id="profile-routing-policy" name="routing_policy">
+                <option value="balanced">Balanced</option>
+                <option value="cost_saver">Cost Saver</option>
+                <option value="speed_first">Speed First</option>
+                <option value="quality_max">Quality Max</option>
+                <option value="local_first">Local First</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="profile-about-me">About You (Custom Context)</label>
+            <textarea id="profile-about-me" name="about_me" rows="2" maxlength="2000" placeholder="Role, skills, stack (e.g., Python/FastAPI backend developer building SaaS APIs)"></textarea>
+          </div>
+
+          <div class="field">
+            <label for="profile-response-style">Preferred Response Style</label>
+            <textarea id="profile-response-style" name="response_style" rows="2" maxlength="2000" placeholder="Tone &amp; formatting preferences (e.g., Direct answers, runnable code, concise explanations)"></textarea>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn-accent btn-compact">Save Profile &amp; Persona</button>
+          </div>
+        </form>
+
+        <section class="vault-section" aria-label="Encrypted Cloud Key Vault">
+          <div class="badge-row">
+            <h2>Encrypted Cloud Key Vault</h2>
+            <span class="badge ok">Encrypted at Rest</span>
+          </div>
+          <p class="hint">Keys saved here sync securely with your account across browsers. Leave blank to keep an existing key.</p>
+          <div id="vault-keys-list" class="vault-keys-list"></div>
+        </section>
+      </div>
+
+      <div class="dialog-footer">
+        <button type="button" id="profile-logout-btn" class="btn-ghost btn-compact">Sign Out</button>
+        <button type="button" id="profile-done-btn" class="btn-subtle btn-compact">Done</button>
+      </div>
+    </div>
   </dialog>
 
   <script src="app.js" defer></script>

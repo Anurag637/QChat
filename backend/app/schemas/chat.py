@@ -95,6 +95,8 @@ class ChatSessionSummary(BaseModel):
     routing_policy: str
     preferred_model: Optional[str] = None
     message_count: int
+    is_public: bool = False
+    share_token: Optional[str] = None
     updated_at: str
 
 
@@ -104,6 +106,21 @@ class ChatSessionDetail(BaseModel):
     system_prompt: str
     routing_policy: str
     preferred_model: Optional[str] = None
+    is_public: bool = False
+    share_token: Optional[str] = None
     messages: List[ChatMessageRecord]
     created_at: str
     updated_at: str
+
+
+class ShareSessionResponse(BaseModel):
+    session_id: str
+    is_public: bool
+    share_token: Optional[str] = None
+
+
+class PublicSharedSessionResponse(BaseModel):
+    title: str
+    author_name: str
+    created_at: str
+    messages: List[ChatMessageRecord]

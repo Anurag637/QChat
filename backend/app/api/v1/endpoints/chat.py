@@ -1,9 +1,17 @@
+from typing import Optional
+
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.api.deps import extract_provider_keys, get_circuits, get_providers
+from backend.app.api.deps import (
+    get_circuits,
+    get_optional_current_user,
+    get_providers,
+    resolve_effective_provider_keys,
+)
 from backend.app.core.security import require_api_key
+from backend.app.db.models import User
 from backend.app.db.session import get_db
 from backend.app.resilience.rate_limiter import enforce_rate_limit
 from backend.app.schemas.chat import ChatCompletionRequest, ChatCompletionResponse, ChatFeedbackRequest
@@ -22,13 +30,16 @@ async def chat_completions(
     request: Request,
     db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ):
     """Execute an auto-routed multi-turn chat completion across all 5 providers (JSON or SSE)."""
+    provider_keys = await resolve_effective_provider_keys(request, db, user)
     service = ChatService(
         db=db,
         providers=get_providers(request),
         circuits=get_circuits(request),
-        provider_keys=extract_provider_keys(request),
+        provider_keys=provider_keys,
+        user=user,
     )
     if payload.stream:
         return StreamingResponse(
@@ -48,12 +59,15 @@ async def submit_chat_feedback(
     request: Request,
     db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ) -> dict:
     """Attach positive or negative user feedback to an inference request log."""
+    provider_keys = await resolve_effective_provider_keys(request, db, user)
     service = ChatService(
         db=db,
         providers=get_providers(request),
         circuits=get_circuits(request),
-        provider_keys=extract_provider_keys(request),
+        provider_keys=provider_keys,
+        user=user,
     )
     return await service.record_feedback(payload.request_id, payload.rating)

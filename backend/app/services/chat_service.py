@@ -1,4 +1,5 @@
 import json
+import secrets
 import time
 import uuid
 from datetime import datetime, timezone
@@ -12,7 +13,7 @@ from backend.app.core.budget import enforce_daily_budget
 from backend.app.core.config import get_settings
 from backend.app.core.guardrails import evaluate_guardrails
 from backend.app.core.logging import generate_request_id, request_id_var
-from backend.app.db.models import ChatMessage, ChatSession, InferenceLog
+from backend.app.db.models import ChatMessage, ChatSession, InferenceLog, User
 from backend.app.db.session import get_session_factory
 from backend.app.models.registry import ModelSpec, model_registry
 from backend.app.providers.base import ProviderResult
@@ -31,7 +32,10 @@ from backend.app.schemas.chat import (
     ChatSessionCreateRequest,
     ChatSessionDetail,
     ChatSessionSummary,
+    PublicSharedSessionResponse,
+    ShareSessionResponse,
 )
+from backend.app.services.auth_service import AuthService
 from backend.app.services.model_service import CustomModelService
 from backend.app.services.monitoring_service import MonitoringService
 from backend.app.services.provider_catalog import get_cached_live_model_ids, resolve_live_model_ids
@@ -46,11 +50,14 @@ class ChatService:
         providers: Dict[str, OpenAICompatibleProvider],
         circuits: Optional[CircuitBreakerRegistry] = None,
         provider_keys: Optional[Dict[str, str]] = None,
+        user: Optional[User] = None,
     ):
         self.db = db
         self.providers = providers
         self.circuits = circuits or CircuitBreakerRegistry()
         self.provider_keys = provider_keys or {}
+        self.user = user
+        self.user_id = user.id if user else None
         self.router = SmartRouter(registry=model_registry, circuits=self.circuits)
 
     def _live_providers(self) -> set[str]:
@@ -64,20 +71,30 @@ class ChatService:
     # Session Management
     # ---------------------------------------------------------
 
+    async def _get_owned_session(self, session_id: str) -> ChatSession:
+        sess = await self.db.get(ChatSession, session_id)
+        if sess is None or sess.user_id != self.user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
+        return sess
+
     async def create_session(self, payload: ChatSessionCreateRequest) -> ChatSessionDetail:
-        if payload.preferred_model and not model_registry.get(payload.preferred_model):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Model '{payload.preferred_model}' is not registered.",
-            )
+        if payload.preferred_model:
+            await CustomModelService.sync_from_db(self.db, user_id=self.user_id)
+            spec = model_registry.get(payload.preferred_model)
+            if spec is None or (spec.is_custom and spec.owner_user_id not in (None, self.user_id)):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Model '{payload.preferred_model}' is not registered.",
+                )
 
         now = datetime.now(timezone.utc)
         session_obj = ChatSession(
             id=uuid.uuid4().hex[:16],
+            user_id=self.user_id,
             title=payload.title.strip(),
             system_prompt=payload.system_prompt.strip(),
             preferred_model=payload.preferred_model,
-            routing_policy=payload.routing_policy,
+            routing_policy=payload.routing_policy or (self.user.routing_policy if self.user else "balanced"),
             created_at=now,
             updated_at=now,
         )
@@ -93,9 +110,10 @@ class ChatService:
                 func.count(ChatMessage.id).label("msg_count"),
             )
             .outerjoin(ChatMessage, ChatMessage.session_id == ChatSession.id)
+            .where(ChatSession.user_id == self.user_id)
             .group_by(ChatSession.id)
             .order_by(ChatSession.updated_at.desc())
-            .limit(30)
+            .limit(50)
         )
         rows = (await self.db.execute(stmt)).all()
         return [
@@ -105,30 +123,26 @@ class ChatService:
                 routing_policy=sess.routing_policy,
                 preferred_model=sess.preferred_model,
                 message_count=int(msg_count or 0),
+                is_public=bool(sess.is_public),
+                share_token=sess.share_token,
                 updated_at=sess.updated_at.isoformat(),
             )
             for sess, msg_count in rows
         ]
 
     async def get_session(self, session_id: str) -> ChatSessionDetail:
-        sess = await self.db.get(ChatSession, session_id)
-        if sess is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
+        sess = await self._get_owned_session(session_id)
         msgs_stmt = select(ChatMessage).where(ChatMessage.session_id == session_id).order_by(ChatMessage.id.asc())
         msgs = (await self.db.execute(msgs_stmt)).scalars().all()
-        return self._to_session_detail(sess, msgs)
+        return self._to_session_detail(sess, list(msgs))
 
     async def delete_session(self, session_id: str) -> None:
-        sess = await self.db.get(ChatSession, session_id)
-        if sess is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
+        sess = await self._get_owned_session(session_id)
         await self.db.delete(sess)
         await self.db.commit()
 
     async def rename_session(self, session_id: str, title: str) -> ChatSessionDetail:
-        sess = await self.db.get(ChatSession, session_id)
-        if sess is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
+        sess = await self._get_owned_session(session_id)
         cleaned = title.strip()
         if not cleaned:
             raise HTTPException(
@@ -146,11 +160,62 @@ class ChatService:
         )
         return self._to_session_detail(sess, list(msg_res.scalars().all()))
 
+    async def share_session(self, session_id: str) -> ShareSessionResponse:
+        sess = await self._get_owned_session(session_id)
+        if not sess.share_token:
+            sess.share_token = secrets.token_urlsafe(16)
+        sess.is_public = True
+        await self.db.commit()
+        await self.db.refresh(sess)
+        return ShareSessionResponse(
+            session_id=sess.id,
+            is_public=True,
+            share_token=sess.share_token,
+        )
+
+    async def unshare_session(self, session_id: str) -> ShareSessionResponse:
+        sess = await self._get_owned_session(session_id)
+        sess.is_public = False
+        sess.share_token = None
+        await self.db.commit()
+        return ShareSessionResponse(
+            session_id=sess.id,
+            is_public=False,
+            share_token=None,
+        )
+
+    async def get_public_session(self, share_token: str) -> PublicSharedSessionResponse:
+        sess = (
+            await self.db.execute(
+                select(ChatSession).where(
+                    ChatSession.share_token == share_token,
+                    ChatSession.is_public.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        if sess is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shared conversation not found.")
+        author_name = "Guest"
+        if sess.user_id:
+            name_val = (
+                await self.db.execute(select(User.name).where(User.id == sess.user_id))
+            ).scalar_one_or_none()
+            if name_val:
+                author_name = name_val
+        msgs_stmt = select(ChatMessage).where(ChatMessage.session_id == sess.id).order_by(ChatMessage.id.asc())
+        msgs = list((await self.db.execute(msgs_stmt)).scalars().all())
+        return PublicSharedSessionResponse(
+            title=sess.title,
+            author_name=author_name,
+            created_at=sess.created_at.isoformat(),
+            messages=self._to_message_records(msgs),
+        )
+
     async def record_feedback(self, request_id: str, rating: str) -> Dict[str, str]:
         row = (
             await self.db.execute(select(InferenceLog).where(InferenceLog.request_id == request_id))
         ).scalar_one_or_none()
-        if row is None:
+        if row is None or row.user_id != self.user_id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inference log not found for request_id.")
         row.feedback = rating
         await self.db.commit()
@@ -413,6 +478,7 @@ class ChatService:
                 providers=self.providers,
                 circuits=self.circuits,
                 provider_keys=self.provider_keys,
+                user=self.user,
             )
             await helper._persist_turn(
                 session_id=request.session_id,
@@ -472,9 +538,9 @@ class ChatService:
                 detail="At least one non-empty user message is required.",
             )
 
-        await enforce_daily_budget(self.db)
-        await CustomModelService.sync_from_db(self.db)
-        telemetry_hints = await MonitoringService.get_telemetry_hints(self.db)
+        await enforce_daily_budget(self.db, user_id=self.user_id)
+        await CustomModelService.sync_from_db(self.db, user_id=self.user_id)
+        telemetry_hints = await MonitoringService.get_telemetry_hints(self.db, user_id=self.user_id)
         allowed_live_ids = get_cached_live_model_ids(self.providers, self.provider_keys)
 
         guard_mode = get_settings().GUARDRAILS_MODE
@@ -523,6 +589,8 @@ class ChatService:
         session_obj: Optional[ChatSession] = None
         if request.session_id:
             session_obj = await self.db.get(ChatSession, request.session_id)
+            if session_obj is not None and session_obj.user_id != self.user_id:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
             if session_obj is None:
                 # Serverless instances (e.g. Vercel /tmp SQLite) do not share container-local DB state;
                 # restore the session record on demand instead of failing with 404.
@@ -530,10 +598,11 @@ class ChatService:
                 system_msg = next((m["content"] for m in sanitized_messages if m["role"] == "system"), "")
                 session_obj = ChatSession(
                     id=request.session_id,
+                    user_id=self.user_id,
                     title=sanitized_last_user[:60] + ("..." if len(sanitized_last_user) > 60 else ""),
                     system_prompt=system_msg,
                     preferred_model=request.preferred_model,
-                    routing_policy=request.routing_policy or "balanced",
+                    routing_policy=request.routing_policy or (self.user.routing_policy if self.user else "balanced"),
                     created_at=now,
                     updated_at=now,
                 )
@@ -545,24 +614,49 @@ class ChatService:
             for m in sanitized_messages
             for att in m.get("attachments", [])
         )
+        effective_preferred = (
+            request.preferred_model
+            or (session_obj.preferred_model if session_obj else None)
+            or (self.user.preferred_model if self.user else None)
+        )
+        effective_policy = (
+            request.routing_policy
+            or (session_obj.routing_policy if session_obj else None)
+            or (self.user.routing_policy if self.user else "balanced")
+        )
         try:
             plan = self.router.analyze_prompt(
                 prompt=sanitized_last_user,
-                preferred_model=request.preferred_model or (session_obj.preferred_model if session_obj else None),
+                preferred_model=effective_preferred,
                 max_tokens=request.max_tokens,
-                routing_policy=request.routing_policy or (session_obj.routing_policy if session_obj else "balanced"),
+                routing_policy=effective_policy,
                 live_providers=self._live_providers(),
                 telemetry_hints=telemetry_hints,
                 require_vision=has_images,
                 allowed_live_ids=allowed_live_ids,
+                user_id=self.user_id,
             )
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ConnectionAbortedError as exc:
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
-        if session_obj and session_obj.system_prompt and not any(m["role"] == "system" for m in sanitized_messages):
-            sanitized_messages.insert(0, {"role": "system", "content": session_obj.system_prompt})
+        persona_prefix = AuthService.build_persona_prefix(self.user)
+        existing_sys_idx = next((i for i, m in enumerate(sanitized_messages) if m["role"] == "system"), None)
+        if existing_sys_idx is not None:
+            if persona_prefix:
+                existing_content = str(sanitized_messages[existing_sys_idx].get("content", "")).strip()
+                sanitized_messages[existing_sys_idx]["content"] = (
+                    f"{persona_prefix}\n\n{existing_content}" if existing_content else persona_prefix
+                )
+        else:
+            system_parts: List[str] = []
+            if persona_prefix:
+                system_parts.append(persona_prefix)
+            if session_obj and session_obj.system_prompt:
+                system_parts.append(session_obj.system_prompt)
+            if system_parts:
+                sanitized_messages.insert(0, {"role": "system", "content": "\n\n".join(system_parts)})
 
         return plan, sanitized_messages, persisted_user_prompt, all_flags
 
@@ -622,6 +716,7 @@ class ChatService:
         self.db.add(
             InferenceLog(
                 request_id=request_id,
+                user_id=self.user_id,
                 prompt=user_prompt,
                 selected_model=model.id,
                 strategy_used=strategy_used,
@@ -649,28 +744,34 @@ class ChatService:
         return f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
 
     @staticmethod
-    def _to_session_detail(sess: ChatSession, msgs: List[ChatMessage]) -> ChatSessionDetail:
+    def _to_message_records(msgs: List[ChatMessage]) -> List[ChatMessageRecord]:
+        return [
+            ChatMessageRecord(
+                id=m.id,
+                role=m.role,
+                content=m.content,
+                model_used=m.model_used,
+                strategy_used=m.strategy_used,
+                latency_ms=round(float(m.latency_ms or 0.0), 2),
+                cost_estimate=round(float(m.cost_estimate or 0.0), 6),
+                prompt_tokens=int(m.prompt_tokens or 0),
+                completion_tokens=int(m.completion_tokens or 0),
+                created_at=m.created_at.isoformat(),
+            )
+            for m in msgs
+        ]
+
+    @classmethod
+    def _to_session_detail(cls, sess: ChatSession, msgs: List[ChatMessage]) -> ChatSessionDetail:
         return ChatSessionDetail(
             id=sess.id,
             title=sess.title,
             system_prompt=sess.system_prompt,
             routing_policy=sess.routing_policy,
             preferred_model=sess.preferred_model,
-            messages=[
-                ChatMessageRecord(
-                    id=m.id,
-                    role=m.role,
-                    content=m.content,
-                    model_used=m.model_used,
-                    strategy_used=m.strategy_used,
-                    latency_ms=round(float(m.latency_ms or 0.0), 2),
-                    cost_estimate=round(float(m.cost_estimate or 0.0), 6),
-                    prompt_tokens=int(m.prompt_tokens or 0),
-                    completion_tokens=int(m.completion_tokens or 0),
-                    created_at=m.created_at.isoformat(),
-                )
-                for m in msgs
-            ],
+            is_public=bool(sess.is_public),
+            share_token=sess.share_token,
+            messages=cls._to_message_records(msgs),
             created_at=sess.created_at.isoformat(),
             updated_at=sess.updated_at.isoformat(),
         )

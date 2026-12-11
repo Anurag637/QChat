@@ -26,6 +26,18 @@ def test_health_and_frontend_served_with_security_headers(client):
     assert page.status_code == 200
     assert "text/html" in page.headers["content-type"]
     assert "Chat Studio" in page.text
+    assert 'rel="manifest"' in page.text
+
+    manifest = client.get("/manifest.webmanifest")
+    assert manifest.status_code == 200
+    assert "manifest+json" in manifest.headers["content-type"]
+    assert manifest.json()["display"] == "standalone"
+
+    sw = client.get("/sw.js")
+    assert sw.status_code == 200
+    assert "javascript" in sw.headers["content-type"]
+    assert client.get("/icon-192.png").status_code == 200
+    assert client.get("/icon-512.png").status_code == 200
 
 
 def test_list_models_matches_registry(client):
@@ -783,3 +795,298 @@ def test_provider_live_catalog_sync_and_google_prefix_stripping(make_client):
     assert run.status_code == 200
     assert run.json()["selected_model"] == "groq/llama-dynamic-active"
     assert run.json()["response_text"] == "Dynamic model OK"
+
+
+def test_auth_email_register_login_logout_and_duplicate_checks(make_client):
+    client = make_client()
+    guest_me = client.get("/api/v1/auth/me")
+    assert guest_me.status_code == 200
+    assert guest_me.json()["authenticated"] is False
+
+    reg = client.post(
+        "/api/v1/auth/register",
+        json={"email": "Alice@Example.com", "name": "Alice", "password": "Password123!"},
+    )
+    assert reg.status_code == 201
+    rdata = reg.json()
+    assert rdata["authenticated"] is True
+    assert rdata["user"]["email"] == "alice@example.com"
+    assert rdata["user"]["name"] == "Alice"
+
+    dup = client.post(
+        "/api/v1/auth/register",
+        json={"email": "alice@example.com", "name": "Alice2", "password": "Password123!"},
+    )
+    assert dup.status_code == 409
+
+    me = client.get("/api/v1/auth/me")
+    assert me.status_code == 200
+    assert me.json()["authenticated"] is True
+    assert me.json()["user"]["email"] == "alice@example.com"
+
+    logout = client.post("/api/v1/auth/logout")
+    assert logout.status_code == 200
+    assert client.get("/api/v1/auth/me").json()["authenticated"] is False
+
+    bad_pw = client.post(
+        "/api/v1/auth/login",
+        json={"email": "alice@example.com", "password": "WrongPassword!"},
+    )
+    assert bad_pw.status_code == 401
+
+    ok_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "alice@example.com", "password": "Password123!"},
+    )
+    assert ok_login.status_code == 200
+    assert ok_login.json()["authenticated"] is True
+    assert ok_login.json()["user"]["name"] == "Alice"
+
+
+def test_google_oauth_login_redirect_and_mocked_callback(make_client):
+    unconfigured = make_client()
+    assert unconfigured.get("/api/v1/auth/google/login", follow_redirects=False).status_code == 501
+
+    from urllib.parse import parse_qs, urlparse
+
+    def google_oauth_transport(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "mock-google-access-token"})
+        if str(request.url) == "https://openidconnect.googleapis.com/v1/userinfo":
+            assert request.headers.get("Authorization") == "Bearer mock-google-access-token"
+            return httpx.Response(
+                200,
+                json={
+                    "sub": "google-sub-12345",
+                    "email": "OAuthUser@Example.com",
+                    "email_verified": True,
+                    "name": "OAuth User",
+                    "picture": "https://example.com/avatar.png",
+                },
+            )
+        return httpx.Response(404)
+
+    client = make_client(
+        GOOGLE_OAUTH_CLIENT_ID="test-client-id",
+        GOOGLE_OAUTH_CLIENT_SECRET="test-client-secret",
+    )
+    client.app.state.oauth_http_client = httpx.AsyncClient(transport=httpx.MockTransport(google_oauth_transport))
+
+    login_redirect = client.get("/api/v1/auth/google/login", follow_redirects=False)
+    assert login_redirect.status_code == 302
+    loc = login_redirect.headers["location"]
+    assert loc.startswith("https://accounts.google.com/o/oauth2/v2/auth")
+    state_param = parse_qs(urlparse(loc).query)["state"][0]
+
+    bad_state = client.get(
+        "/api/v1/auth/google/callback?code=abc&state=tampered",
+        follow_redirects=False,
+    )
+    assert bad_state.status_code == 302
+    assert "auth_error=" in bad_state.headers["location"]
+
+    callback = client.get(
+        f"/api/v1/auth/google/callback?code=validcode&state={state_param}",
+        follow_redirects=False,
+    )
+    assert callback.status_code == 302
+    assert callback.headers["location"] == "/"
+
+    me = client.get("/api/v1/auth/me").json()
+    assert me["authenticated"] is True
+    assert me["google_oauth_enabled"] is True
+    assert me["user"]["email"] == "oauthuser@example.com"
+    assert me["user"]["has_google"] is True
+    assert me["user"]["has_password"] is False
+
+
+def test_multi_user_isolation_vault_persona_metrics_and_share_links(make_client, tmp_path):
+    import sqlite3
+
+    captured_calls: list[dict] = []
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "openai/gpt-oss-20b"}]})
+        payload = json.loads(request.content.decode("utf-8"))
+        captured_calls.append(
+            {
+                "auth": request.headers.get("Authorization", ""),
+                "messages": payload.get("messages", []),
+            }
+        )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Personalized response OK"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 6},
+            },
+        )
+
+    user_a = make_client(AUTH_SECRET="unit-test-vault-secret-123")
+    user_a.app.state.providers["groq"] = OpenAICompatibleProvider(
+        provider_name="Groq",
+        base_url="https://api.groq.com/openai/v1",
+        api_key=None,
+        env_var_name="GROQ_API_KEY",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(groq_handler)),
+    )
+
+    from fastapi.testclient import TestClient
+
+    user_b = TestClient(user_a.app)
+    guest = TestClient(user_a.app)
+
+    assert (
+        user_a.post(
+            "/api/v1/auth/register",
+            json={"email": "alice@example.com", "name": "Alice", "password": "Password123!"},
+        ).status_code
+        == 201
+    )
+    assert (
+        user_b.post(
+            "/api/v1/auth/register",
+            json={"email": "bob@example.com", "name": "Bob", "password": "Password123!"},
+        ).status_code
+        == 201
+    )
+
+    # 1. Vault key encryption + resolution + zero plaintext leakage
+    vault_res = user_a.put(
+        "/api/v1/auth/vault/keys",
+        json={"keys": {"groq": "gsk_alice_secret_987654"}},
+    )
+    assert vault_res.status_code == 200
+    groq_status = next(item for item in vault_res.json() if item["provider"] == "groq")
+    assert groq_status["configured"] is True
+    assert "987654" not in (groq_status["key_hint"] or "") or groq_status["key_hint"].startswith("gsk_")
+    assert "gsk_alice_secret_987654" not in vault_res.text
+
+    db_file = tmp_path / "test_0.db"
+    sconn = sqlite3.connect(db_file)
+    raw_rows = sconn.execute("SELECT encrypted_key FROM user_provider_keys").fetchall()
+    sconn.close()
+    assert len(raw_rows) == 1
+    assert "gsk_alice_secret_987654" not in raw_rows[0][0]
+
+    # 2. User persona profile update + automatic system message injection
+    prof_res = user_a.patch(
+        "/api/v1/auth/profile",
+        json={
+            "name": "Alice",
+            "about_me": "FastAPI backend architect",
+            "response_style": "Use concise bullet points",
+            "preferred_model": None,
+            "routing_policy": "speed_first",
+        },
+    )
+    assert prof_res.status_code == 200
+
+    sess_a = user_a.post("/api/v1/sessions", json={"title": "Alice Private Thread"}).json()
+    comp_a = user_a.post(
+        "/api/v1/chat/completions",
+        json={
+            "session_id": sess_a["id"],
+            "messages": [{"role": "user", "content": "Explain connection pooling."}],
+            "preferred_model": "groq/openai/gpt-oss-20b",
+            "stream": False,
+        },
+    )
+    assert comp_a.status_code == 200
+    req_id_a = comp_a.json()["request_id"]
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["auth"] == "Bearer gsk_alice_secret_987654"
+    sys_msg = captured_calls[0]["messages"][0]
+    assert sys_msg["role"] == "system"
+    assert "FastAPI backend architect" in sys_msg["content"]
+    assert "Use concise bullet points" in sys_msg["content"]
+
+    # 3. Private custom model + private template created by Alice
+    custom_a = user_a.post(
+        "/api/v1/models/custom",
+        json={"provider": "groq", "model_id": "alice-private-model", "tier": "fast"},
+    )
+    assert custom_a.status_code == 201
+    custom_id = custom_a.json()["id"]
+
+    tmpl_a = user_a.post(
+        "/api/v1/templates",
+        json={"name": "Alice Only Template", "category": "custom", "content": "Review {code}"},
+    )
+    assert tmpl_a.status_code == 201
+    tmpl_id = tmpl_a.json()["id"]
+
+    # 4. Bob & Guest must NOT see or mutate Alice's sessions, templates, custom models, metrics, or feedback
+    for other in (user_b, guest):
+        assert other.get("/api/v1/sessions").json() == []
+        assert other.get(f"/api/v1/sessions/{sess_a['id']}").status_code == 404
+        assert other.patch(f"/api/v1/sessions/{sess_a['id']}", json={"title": "Hacked"}).status_code == 404
+        assert other.delete(f"/api/v1/sessions/{sess_a['id']}").status_code == 404
+        assert not any(t["id"] == tmpl_id for t in other.get("/api/v1/templates").json())
+        assert other.delete(f"/api/v1/templates/{tmpl_id}").status_code == 404
+        assert not any(m["id"] == custom_id for m in other.get("/api/v1/models").json())
+        assert other.delete(f"/api/v1/models/custom/{custom_id}").status_code == 404
+        assert other.post(
+            "/api/v1/routing/analyze",
+            json={"prompt": "Hello", "preferred_model": custom_id},
+        ).status_code == 404
+        assert other.post(
+            "/api/v1/chat/feedback",
+            json={"request_id": req_id_a, "rating": "down"},
+        ).status_code == 404
+        assert other.get("/api/v1/monitoring/metrics").json()["total_requests"] == 0
+        assert json.loads(other.get("/api/v1/monitoring/export?fmt=json").text) == []
+
+    # 5. Shareable read-only link + revocation
+    shared = user_a.post(f"/api/v1/sessions/{sess_a['id']}/share")
+    assert shared.status_code == 200
+    sdata = shared.json()
+    assert sdata["is_public"] is True
+    token = sdata["share_token"]
+    assert token
+
+    assert user_b.post(f"/api/v1/sessions/{sess_a['id']}/share").status_code == 404
+
+    pub = guest.get(f"/api/v1/sessions/public/{token}")
+    assert pub.status_code == 200
+    pdata = pub.json()
+    assert pdata["title"] == "Alice Private Thread"
+    assert pdata["author_name"] == "Alice"
+    assert len(pdata["messages"]) == 2
+    assert "alice@example.com" not in pub.text
+
+    revoked = user_a.delete(f"/api/v1/sessions/{sess_a['id']}/share")
+    assert revoked.status_code == 200
+    assert revoked.json()["is_public"] is False
+    assert guest.get(f"/api/v1/sessions/public/{token}").status_code == 404
+
+
+def test_schema_migrations_add_user_columns_to_legacy_tables(tmp_path):
+    import sqlite3
+
+    from sqlalchemy import create_engine
+
+    from backend.app.db.session import _run_schema_migrations
+
+    legacy_db = tmp_path / "legacy_pre_v4.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.execute("CREATE TABLE inference_logs (id INTEGER PRIMARY KEY, request_id VARCHAR(64))")
+    conn.execute("CREATE TABLE chat_sessions (id VARCHAR(64) PRIMARY KEY, title VARCHAR(200))")
+    conn.execute("CREATE TABLE prompt_templates (id VARCHAR(64) PRIMARY KEY, name VARCHAR(120))")
+    conn.execute("CREATE TABLE custom_models (id VARCHAR(128) PRIMARY KEY, provider VARCHAR(32))")
+    conn.commit()
+    conn.close()
+
+    sync_engine = create_engine(f"sqlite:///{legacy_db.as_posix()}")
+    with sync_engine.begin() as sconn:
+        _run_schema_migrations(sconn)
+    sync_engine.dispose()
+
+    vconn = sqlite3.connect(legacy_db)
+    for table in ("inference_logs", "chat_sessions", "prompt_templates", "custom_models"):
+        cols = {row[1] for row in vconn.execute(f"PRAGMA table_info({table})").fetchall()}
+        assert "user_id" in cols
+    sess_cols = {row[1] for row in vconn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
+    vconn.close()
+    assert {"share_token", "is_public"}.issubset(sess_cols)

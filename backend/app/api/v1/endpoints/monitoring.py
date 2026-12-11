@@ -3,8 +3,9 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.api.deps import get_circuits
+from backend.app.api.deps import get_circuits, get_optional_current_user
 from backend.app.core.security import require_api_key
+from backend.app.db.models import User
 from backend.app.db.session import get_db
 from backend.app.schemas.metrics import MetricsResponse
 from backend.app.services.monitoring_service import MonitoringService
@@ -17,9 +18,10 @@ async def get_metrics(
     request: Request,
     db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ) -> MetricsResponse:
-    """Return aggregated request, latency percentiles, cost, circuit, and per-model metrics."""
-    service = MonitoringService(db=db, circuits=get_circuits(request))
+    """Return aggregated request, latency percentiles, cost, circuit, and per-model metrics scoped by user."""
+    service = MonitoringService(db=db, circuits=get_circuits(request), user_id=user.id if user else None)
     return await service.get_system_metrics()
 
 
@@ -30,9 +32,10 @@ async def export_logs(
     limit: int = Query(default=500, ge=1, le=2000),
     db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
+    user: Optional[User] = Depends(get_optional_current_user),
 ) -> Response:
-    """Download recent inference telemetry in CSV or JSON format."""
-    service = MonitoringService(db=db, circuits=get_circuits(request))
+    """Download recent inference telemetry in CSV or JSON format scoped by user."""
+    service = MonitoringService(db=db, circuits=get_circuits(request), user_id=user.id if user else None)
     content = await service.export_logs(fmt=fmt, limit=limit)
     if fmt == "csv":
         return Response(

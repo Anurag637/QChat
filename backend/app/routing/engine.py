@@ -86,6 +86,7 @@ class SmartRouter:
         telemetry_hints: Optional[Dict[str, Dict[str, float]]] = None,
         require_vision: bool = False,
         allowed_live_ids: Optional[Dict[str, Set[str]]] = None,
+        user_id: Optional[str] = None,
     ) -> RoutingPlan:
         """Analyze prompt characteristics and pick an ordered execution plan."""
         intent = self._classify_intent(prompt)
@@ -93,7 +94,12 @@ class SmartRouter:
         complexity = self._classify_complexity(prompt, estimated_tokens, intent)
         policy = self._parse_policy(routing_policy)
 
-        all_models = self._registry.list_models()
+        raw_models = self._registry.list_models()
+        all_models = [
+            m
+            for m in raw_models
+            if not (m.is_custom and m.owner_user_id is not None and m.owner_user_id != user_id)
+        ]
         if not all_models:
             raise RuntimeError("ModelRegistry is empty.")
 
@@ -102,7 +108,9 @@ class SmartRouter:
 
         if preferred_model:
             override = self._registry.get(preferred_model)
-            if override is None:
+            if override is None or (
+                override.is_custom and override.owner_user_id is not None and override.owner_user_id != user_id
+            ):
                 raise KeyError(f"Model '{preferred_model}' is not registered.")
             if self._is_circuit_open(override.id):
                 raise ConnectionAbortedError(f"Circuit breaker is open for '{override.id}'.")

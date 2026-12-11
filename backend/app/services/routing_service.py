@@ -14,7 +14,7 @@ from backend.app.core.budget import enforce_daily_budget
 from backend.app.core.config import get_settings
 from backend.app.core.guardrails import evaluate_guardrails
 from backend.app.core.logging import generate_request_id, request_id_var
-from backend.app.db.models import InferenceLog
+from backend.app.db.models import InferenceLog, User
 from backend.app.models.registry import ModelSpec, model_registry
 from backend.app.providers.base import ProviderResult
 from backend.app.providers.openai_compat import OpenAICompatibleProvider
@@ -33,6 +33,7 @@ from backend.app.schemas.routing import (
     RouteAnalyzeResponse,
     ShadowComparisonSchema,
 )
+from backend.app.services.auth_service import AuthService
 from backend.app.services.model_service import CustomModelService
 from backend.app.services.monitoring_service import MonitoringService
 from backend.app.services.provider_catalog import get_cached_live_model_ids
@@ -49,11 +50,14 @@ class RoutingService:
         providers: Dict[str, OpenAICompatibleProvider],
         circuits: Optional[CircuitBreakerRegistry] = None,
         provider_keys: Optional[Dict[str, str]] = None,
+        user: Optional[User] = None,
     ):
         self.db = db
         self.providers = providers
         self.circuits = circuits or CircuitBreakerRegistry()
         self.provider_keys = provider_keys or {}
+        self.user = user
+        self.user_id = user.id if user else None
         self.router = SmartRouter(registry=model_registry, circuits=self.circuits)
 
     def _live_providers(self) -> set[str]:
@@ -77,22 +81,30 @@ class RoutingService:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=guard.block_reason)
         effective_prompt = guard.sanitized_text
 
-        await enforce_daily_budget(self.db)
-        await CustomModelService.sync_from_db(self.db)
-        telemetry_hints = await MonitoringService.get_telemetry_hints(self.db)
+        await enforce_daily_budget(self.db, user_id=self.user_id)
+        await CustomModelService.sync_from_db(self.db, user_id=self.user_id)
+        telemetry_hints = await MonitoringService.get_telemetry_hints(self.db, user_id=self.user_id)
         allowed_live_ids = get_cached_live_model_ids(self.providers, self.provider_keys)
+        persona_prefix = AuthService.build_persona_prefix(self.user)
+        model_prompt = f"{persona_prefix}\n\n{effective_prompt}" if persona_prefix else effective_prompt
+        user_scope = (
+            f"{self.user_id}:{hashlib.sha256(persona_prefix.encode('utf-8')).hexdigest()[:12]}"
+            if self.user_id
+            else "guest"
+        )
 
         live_providers = self._live_providers()
         try:
             plan = self.router.analyze_prompt(
                 prompt=effective_prompt,
-                preferred_model=request.preferred_model,
+                preferred_model=request.preferred_model or (self.user.preferred_model if self.user else None),
                 max_tokens=request.max_tokens,
-                routing_policy=request.routing_policy,
+                routing_policy=request.routing_policy or (self.user.routing_policy if self.user else "balanced"),
                 max_cost_usd=request.max_cost_usd,
                 live_providers=live_providers,
                 telemetry_hints=telemetry_hints,
                 allowed_live_ids=allowed_live_ids,
+                user_id=self.user_id,
             )
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -111,6 +123,7 @@ class RoutingService:
             prompt=effective_prompt,
             max_tokens=request.max_tokens,
             temperature=request.temperature,
+            user_scope=user_scope,
         )
 
         start = time.perf_counter()
@@ -163,7 +176,7 @@ class RoutingService:
                     last_model = candidate
                     result = await self._invoke_model(
                         model=candidate,
-                        prompt=effective_prompt,
+                        prompt=model_prompt,
                         max_tokens=request.max_tokens,
                         temperature=request.temperature,
                     )
@@ -185,7 +198,7 @@ class RoutingService:
                 shadow_task = asyncio.create_task(
                     self._run_shadow(
                         model=shadow_spec,
-                        prompt=effective_prompt,
+                        prompt=model_prompt,
                         max_tokens=request.max_tokens,
                         temperature=request.temperature,
                     )
@@ -238,6 +251,7 @@ class RoutingService:
 
         log_entry = InferenceLog(
             request_id=req_id,
+            user_id=self.user_id,
             prompt=effective_prompt,
             selected_model=executed_model.id,
             strategy_used=strategy_display,
@@ -320,16 +334,18 @@ class RoutingService:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=guard.block_reason)
         effective_prompt = guard.sanitized_text
 
-        await enforce_daily_budget(self.db)
-        await CustomModelService.sync_from_db(self.db)
-        telemetry_hints = await MonitoringService.get_telemetry_hints(self.db)
+        await enforce_daily_budget(self.db, user_id=self.user_id)
+        await CustomModelService.sync_from_db(self.db, user_id=self.user_id)
+        telemetry_hints = await MonitoringService.get_telemetry_hints(self.db, user_id=self.user_id)
         allowed_live_ids = get_cached_live_model_ids(self.providers, self.provider_keys)
+        persona_prefix = AuthService.build_persona_prefix(self.user)
+        model_prompt = f"{persona_prefix}\n\n{effective_prompt}" if persona_prefix else effective_prompt
 
         specs: List[ModelSpec] = []
         if request.models:
             for mid in request.models:
                 spec = model_registry.get(mid)
-                if spec is None:
+                if spec is None or (spec.is_custom and spec.owner_user_id not in (None, self.user_id)):
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Model '{mid}' not found.")
                 if spec not in specs:
                     specs.append(spec)
@@ -340,6 +356,7 @@ class RoutingService:
                 live_providers=self._live_providers(),
                 telemetry_hints=telemetry_hints,
                 allowed_live_ids=allowed_live_ids,
+                user_id=self.user_id,
             )
             specs = plan.ranked_candidates[:3]
 
@@ -347,7 +364,7 @@ class RoutingService:
             start = time.perf_counter()
             res = await self._invoke_model(
                 model=spec,
-                prompt=effective_prompt,
+                prompt=model_prompt,
                 max_tokens=request.max_tokens,
                 temperature=request.temperature,
             )
@@ -385,6 +402,7 @@ class RoutingService:
             self.db.add(
                 InferenceLog(
                     request_id=req_id,
+                    user_id=self.user_id,
                     prompt=effective_prompt,
                     selected_model=r.model_id,
                     strategy_used="arena_benchmark",
@@ -502,9 +520,16 @@ class RoutingService:
         return round(completion_tokens / (latency_ms / 1000.0), 2)
 
     @staticmethod
-    def _build_cache_keys(model_id: str, prompt: str, max_tokens: int, temperature: float) -> Tuple[str, str]:
+    def _build_cache_keys(
+        model_id: str,
+        prompt: str,
+        max_tokens: int,
+        temperature: float,
+        user_scope: str = "guest",
+    ) -> Tuple[str, str]:
         exact_raw = json.dumps(
             {
+                "scope": user_scope,
                 "model": model_id,
                 "prompt": prompt,
                 "max_tokens": max_tokens,
@@ -513,6 +538,6 @@ class RoutingService:
             sort_keys=True,
         )
         exact_digest = hashlib.sha256(exact_raw.encode("utf-8")).hexdigest()
-        bucket_raw = f"{model_id}:{max_tokens}:{round(temperature, 3)}"
+        bucket_raw = f"{user_scope}:{model_id}:{max_tokens}:{round(temperature, 3)}"
         bucket_digest = hashlib.sha256(bucket_raw.encode("utf-8")).hexdigest()[:24]
         return f"prompt_cache:{exact_digest}", f"semantic_bucket:{bucket_digest}"
