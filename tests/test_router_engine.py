@@ -93,3 +93,24 @@ def test_routing_policies_and_circuit_skip():
         routing_policy="quality_max",
     )
     assert rerouted.selected_model.id != first_choice
+
+
+def test_telemetry_hints_adjust_routing_scores():
+    router = SmartRouter()
+    baseline = router.analyze_prompt("What is the capital of France?", routing_policy="balanced")
+    winner_id = baseline.selected_model.id
+    runner_up = next(c for c in baseline.candidate_scores if c.model_id != winner_id)
+
+    hints = {
+        winner_id: {"avg_latency_ms": 2200.0, "feedback_bonus": -0.08},
+        runner_up.model_id: {"avg_latency_ms": 80.0, "feedback_bonus": 0.08},
+    }
+    informed = router.analyze_prompt(
+        "What is the capital of France?",
+        routing_policy="balanced",
+        telemetry_hints=hints,
+    )
+    scores_by_id = {c.model_id: c.total_score for c in informed.candidate_scores}
+    base_by_id = {c.model_id: c.total_score for c in baseline.candidate_scores}
+    assert scores_by_id[runner_up.model_id] > base_by_id[runner_up.model_id]
+    assert scores_by_id[winner_id] < base_by_id[winner_id]

@@ -2,10 +2,10 @@ import json
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.budget import enforce_daily_budget
@@ -28,6 +28,8 @@ from backend.app.schemas.chat import (
     ChatSessionDetail,
     ChatSessionSummary,
 )
+from backend.app.services.model_service import CustomModelService
+from backend.app.services.monitoring_service import MonitoringService
 
 
 class ChatService:
@@ -118,6 +120,37 @@ class ChatService:
         await self.db.delete(sess)
         await self.db.commit()
 
+    async def rename_session(self, session_id: str, title: str) -> ChatSessionDetail:
+        sess = await self.db.get(ChatSession, session_id)
+        if sess is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
+        cleaned = title.strip()
+        if not cleaned:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Session title cannot be empty.",
+            )
+        sess.title = cleaned[:200]
+        sess.updated_at = datetime.now(timezone.utc)
+        await self.db.commit()
+        await self.db.refresh(sess)
+        msg_res = await self.db.execute(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session_id)
+            .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        )
+        return self._to_session_detail(sess, list(msg_res.scalars().all()))
+
+    async def record_feedback(self, request_id: str, rating: str) -> Dict[str, str]:
+        row = (
+            await self.db.execute(select(InferenceLog).where(InferenceLog.request_id == request_id))
+        ).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inference log not found for request_id.")
+        row.feedback = rating
+        await self.db.commit()
+        return {"request_id": request_id, "feedback": rating}
+
     # ---------------------------------------------------------
     # Chat Completions
     # ---------------------------------------------------------
@@ -194,6 +227,8 @@ class ChatService:
             guardrail_flags=guardrail_flags,
             fallback_triggered=fallback_triggered,
             fallback_from=fallback_from,
+            replace_history=request.replace_history,
+            prior_messages=msg_dicts,
         )
 
         return ChatCompletionResponse(
@@ -323,6 +358,8 @@ class ChatService:
                     guardrail_flags=guardrail_flags,
                     fallback_triggered=False,
                     fallback_from=None,
+                    replace_history=request.replace_history,
+                    prior_messages=msg_dicts,
                 )
 
             if openai_format:
@@ -360,13 +397,17 @@ class ChatService:
             )
 
         await enforce_daily_budget(self.db)
+        await CustomModelService.sync_from_db(self.db)
+        telemetry_hints = await MonitoringService.get_telemetry_hints(self.db)
 
         guard_mode = get_settings().GUARDRAILS_MODE
         all_flags: List[str] = []
-        sanitized_messages: List[Dict[str, str]] = []
+        sanitized_messages: List[Dict[str, Any]] = []
         sanitized_last_user = last_user
+        last_att_names: List[str] = []
 
         for msg in request.messages:
+            sanitized_atts: List[Dict[str, str]] = []
             if msg.role == "user":
                 outcome = evaluate_guardrails(msg.content, mode=guard_mode)
                 if outcome.blocked:
@@ -374,10 +415,33 @@ class ChatService:
                 for flag in outcome.flags:
                     if flag not in all_flags:
                         all_flags.append(flag)
-                sanitized_messages.append({"role": msg.role, "content": outcome.sanitized_text})
+                for att in msg.attachments:
+                    att_dict: Dict[str, str] = {"name": att.name, "mime_type": att.mime_type}
+                    if att.text_content is not None:
+                        att_outcome = evaluate_guardrails(att.text_content, mode=guard_mode)
+                        if att_outcome.blocked:
+                            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=att_outcome.block_reason)
+                        for flag in att_outcome.flags:
+                            if flag not in all_flags:
+                                all_flags.append(flag)
+                        att_dict["text_content"] = att_outcome.sanitized_text
+                    if att.data_url is not None:
+                        att_dict["data_url"] = att.data_url
+                    sanitized_atts.append(att_dict)
+                msg_entry: Dict[str, Any] = {"role": msg.role, "content": outcome.sanitized_text}
+                if sanitized_atts:
+                    msg_entry["attachments"] = sanitized_atts
+                    last_att_names = [a["name"] for a in sanitized_atts]
+                else:
+                    last_att_names = []
+                sanitized_messages.append(msg_entry)
                 sanitized_last_user = outcome.sanitized_text.strip()
             else:
                 sanitized_messages.append({"role": msg.role, "content": msg.content})
+
+        persisted_user_prompt = sanitized_last_user
+        if last_att_names:
+            persisted_user_prompt = f"{sanitized_last_user}\n\n[Attachments: {', '.join(last_att_names)}]"
 
         session_obj: Optional[ChatSession] = None
         if request.session_id:
@@ -406,6 +470,7 @@ class ChatService:
                 max_tokens=request.max_tokens,
                 routing_policy=request.routing_policy or (session_obj.routing_policy if session_obj else "balanced"),
                 live_providers=self._live_providers(),
+                telemetry_hints=telemetry_hints,
             )
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -415,7 +480,7 @@ class ChatService:
         if session_obj and session_obj.system_prompt and not any(m["role"] == "system" for m in sanitized_messages):
             sanitized_messages.insert(0, {"role": "system", "content": session_obj.system_prompt})
 
-        return plan, sanitized_messages, sanitized_last_user, all_flags
+        return plan, sanitized_messages, persisted_user_prompt, all_flags
 
     async def _persist_turn(
         self,
@@ -436,6 +501,8 @@ class ChatService:
         guardrail_flags: List[str],
         fallback_triggered: bool,
         fallback_from: Optional[str],
+        replace_history: bool = False,
+        prior_messages: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         if session_id:
             sess = await self.db.get(ChatSession, session_id)
@@ -444,7 +511,15 @@ class ChatService:
                 if sess.title == "New Chat":
                     sess.title = user_prompt[:60] + ("..." if len(user_prompt) > 60 else "")
                 sess.updated_at = now
-                self.db.add(ChatMessage(session_id=session_id, role="user", content=user_prompt, created_at=now))
+                if replace_history and prior_messages is not None:
+                    await self.db.execute(delete(ChatMessage).where(ChatMessage.session_id == session_id))
+                    non_system = [m for m in prior_messages if m.get("role") != "system"]
+                    for idx, pm in enumerate(non_system):
+                        is_last_user = idx == len(non_system) - 1 and pm.get("role") == "user"
+                        content_text = user_prompt if is_last_user else str(pm.get("content", ""))
+                        self.db.add(ChatMessage(session_id=session_id, role=pm["role"], content=content_text, created_at=now))
+                else:
+                    self.db.add(ChatMessage(session_id=session_id, role="user", content=user_prompt, created_at=now))
                 self.db.add(
                     ChatMessage(
                         session_id=session_id,

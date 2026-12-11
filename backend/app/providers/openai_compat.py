@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from typing import AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
 
@@ -44,14 +44,14 @@ class OpenAICompatibleProvider:
         self,
         model_id: str,
         prompt: Optional[str] = None,
-        messages: Optional[List[Dict[str, str]]] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
         max_tokens: int = 1024,
         temperature: float = 0.7,
         api_key_override: Optional[str] = None,
         base_url_override: Optional[str] = None,
     ) -> ProviderResult:
         normalized_messages = self._normalize_messages(prompt=prompt, messages=messages)
-        prompt_text = "\n".join(m["content"] for m in normalized_messages)
+        prompt_text = self._flatten_prompt_text(normalized_messages)
         active_key = (api_key_override or self.api_key or "").strip() or None
         active_base = (base_url_override or self.base_url).rstrip("/")
 
@@ -116,14 +116,14 @@ class OpenAICompatibleProvider:
         self,
         model_id: str,
         prompt: Optional[str] = None,
-        messages: Optional[List[Dict[str, str]]] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
         max_tokens: int = 1024,
         temperature: float = 0.7,
         api_key_override: Optional[str] = None,
         base_url_override: Optional[str] = None,
     ) -> AsyncIterator[StreamChunk]:
         normalized_messages = self._normalize_messages(prompt=prompt, messages=messages)
-        prompt_text = "\n".join(m["content"] for m in normalized_messages)
+        prompt_text = self._flatten_prompt_text(normalized_messages)
         prompt_tokens = max(1, len(prompt_text) // 4)
         active_key = (api_key_override or self.api_key or "").strip() or None
         active_base = (base_url_override or self.base_url).rstrip("/")
@@ -214,13 +214,65 @@ class OpenAICompatibleProvider:
     @staticmethod
     def _normalize_messages(
         prompt: Optional[str],
-        messages: Optional[List[Dict[str, str]]],
-    ) -> List[Dict[str, str]]:
+        messages: Optional[List[Dict[str, Any]]],
+    ) -> List[Dict[str, Any]]:
         if messages:
-            return [{"role": m["role"], "content": m["content"]} for m in messages if m.get("content")]
+            normalized: List[Dict[str, Any]] = []
+            for m in messages:
+                text = (m.get("content") or "").strip()
+                atts = m.get("attachments") or []
+                if not text and not atts:
+                    continue
+
+                text_blocks: List[str] = [text] if text else []
+                image_parts: List[Dict[str, Any]] = []
+                for att in atts:
+                    if isinstance(att, dict):
+                        name = att.get("name") or "file"
+                        t_content = att.get("text_content")
+                        d_url = att.get("data_url")
+                    else:
+                        name = getattr(att, "name", "file")
+                        t_content = getattr(att, "text_content", None)
+                        d_url = getattr(att, "data_url", None)
+
+                    if t_content:
+                        text_blocks.append(f"\n\n[Attached file: {name}]\n```\n{t_content}\n```")
+                    if d_url:
+                        image_parts.append({"type": "image_url", "image_url": {"url": d_url}})
+
+                combined_text = "".join(text_blocks).strip() or "Analyze the attached content."
+                if image_parts:
+                    normalized.append(
+                        {
+                            "role": m["role"],
+                            "content": [{"type": "text", "text": combined_text}, *image_parts],
+                        }
+                    )
+                else:
+                    normalized.append({"role": m["role"], "content": combined_text})
+            return normalized
         if prompt is not None:
             return [{"role": "user", "content": prompt}]
         raise ValueError("Either prompt or messages must be provided.")
+
+    @staticmethod
+    def _flatten_prompt_text(normalized_messages: List[Dict[str, Any]]) -> str:
+        parts: List[str] = []
+        for m in normalized_messages:
+            c = m.get("content")
+            if isinstance(c, str):
+                parts.append(c)
+            elif isinstance(c, list):
+                img_count = 0
+                for item in c:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        parts.append(str(item.get("text") or ""))
+                    elif isinstance(item, dict) and item.get("type") == "image_url":
+                        img_count += 1
+                if img_count:
+                    parts.append(f"[{img_count} image attachment(s)]")
+        return "\n".join(p for p in parts if p)
 
     async def _mock_response(self, model_id: str, prompt: str) -> ProviderResult:
         await asyncio.sleep(0.03)

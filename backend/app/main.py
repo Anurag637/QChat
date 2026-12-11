@@ -125,7 +125,7 @@ def create_app() -> FastAPI:
             CORSMiddleware,
             allow_origins=settings.CORS_ORIGINS,
             allow_credentials=allow_creds,
-            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=[
                 "Content-Type",
                 "Authorization",
@@ -159,7 +159,7 @@ def create_app() -> FastAPI:
             "database_ephemeral": bool(
                 os.environ.get("VERCEL") and settings.resolved_database_url.startswith("sqlite")
             ),
-            "auth_required": bool((settings.API_KEY or "").strip()),
+            "auth_required": bool(settings.resolved_api_keys),
             "allow_client_keys": settings.ALLOW_CLIENT_PROVIDER_KEYS,
             "rate_limit_enabled": settings.RATE_LIMIT_ENABLED,
             "semantic_cache_enabled": settings.SEMANTIC_CACHE_ENABLED,

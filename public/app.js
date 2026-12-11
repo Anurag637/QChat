@@ -19,11 +19,26 @@ const BYOK_STORAGE_KEYS = {
 
 const LOCAL_SESSIONS_KEY = "qchat_sessions_mirror_v1";
 const REMEMBER_BYOK_KEY = "qchat_remember_byok";
+const WORKBENCH_OPEN_KEY = "qchat_workbench_open";
+const DLG_BYOK_INPUTS = {
+  google: "dlg-key-google",
+  groq: "dlg-key-groq",
+  openrouter: "dlg-key-openrouter",
+  huggingface: "dlg-key-hf",
+};
+const MAX_ATTACHMENTS = 5;
+const MAX_FILE_BYTES = 3500000;
+const MAX_TEXT_CHARS = 100000;
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
 
 let cachedModels = [];
 let cachedTemplates = [];
+let cachedSessions = [];
+let sessionsFetchSeq = 0;
 let activeSessionId = null;
 let chatHistory = [];
+let pendingAttachments = [];
+let editingTurnIndex = null;
 let chatAbortController = null;
 let codeBlockCounter = 0;
 let metricsRefreshTimer = null;
@@ -339,8 +354,19 @@ const tabPanels = new Map([
   ["tab-btn-models", document.getElementById("panel-models")],
 ]);
 
+function setWorkbenchExpanded(expanded, persist = true) {
+  const toggle = document.getElementById("dev-mode-toggle");
+  const nav = document.getElementById("workbench-nav");
+  if (nav) nav.hidden = !expanded;
+  if (toggle) toggle.setAttribute("aria-expanded", String(Boolean(expanded)));
+  if (persist) safeStorageSet(window.localStorage, WORKBENCH_OPEN_KEY, expanded ? "1" : "0");
+}
+
 function activateTab(selectedBtn) {
   if (!selectedBtn) return;
+  if (selectedBtn.closest("#workbench-nav")) {
+    setWorkbenchExpanded(true, false);
+  }
   for (const btn of tabButtons) {
     const isSelected = btn === selectedBtn;
     btn.setAttribute("aria-selected", String(isSelected));
@@ -410,7 +436,7 @@ async function checkHealth() {
     if (statusEl) {
       statusEl.textContent = openCircuits > 0 ? `${label} · ${openCircuits} open` : label;
     }
-    if (dot) dot.className = openCircuits > 0 ? "status-dot" : "status-dot healthy";
+    if (dot) dot.className = openCircuits > 0 || live.length === 0 ? "status-dot" : "status-dot healthy";
     if (keysHint) {
       keysHint.textContent = live.length > 0 ? `${live.length} active provider(s)` : "Connect providers (Demo)";
     }
@@ -465,6 +491,20 @@ async function populateModelSelects() {
       }
       if (prevVal && models.some((m) => m.id === prevVal)) sel.value = prevVal;
     }
+
+    document.querySelectorAll(".msg-retry-select").forEach((sel) => {
+      clearElement(sel);
+      const first = document.createElement("option");
+      first.value = "";
+      first.textContent = "Switch model...";
+      sel.appendChild(first);
+      for (const m of models) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = `${m.display_name} (${m.provider})`;
+        sel.appendChild(opt);
+      }
+    });
   } catch (err) {
     setStatus("form-status", `Failed to load models: ${err.message}`, true);
   }
@@ -579,8 +619,17 @@ function createCopyIconSvg() {
   return svg;
 }
 
+function isSafeHttpUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function appendInlineNodes(target, lineText) {
-  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+  const tokenRegex = /(`[^`]+`|\[[^\]\n]+\]\(([^)\s]+)\)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*)/g;
   let lastIndex = 0;
   let match;
   while ((match = tokenRegex.exec(lineText)) !== null) {
@@ -593,10 +642,32 @@ function appendInlineNodes(target, lineText) {
       code.className = "inline-code";
       code.textContent = token.slice(1, -1);
       target.appendChild(code);
+    } else if (token.startsWith("[") && match[2]) {
+      const closeBracket = token.indexOf("](");
+      const label = closeBracket > 1 ? token.slice(1, closeBracket) : token;
+      const href = match[2];
+      if (isSafeHttpUrl(href)) {
+        const a = document.createElement("a");
+        a.href = href;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = label;
+        target.appendChild(a);
+      } else {
+        target.appendChild(document.createTextNode(token));
+      }
     } else if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
       const strong = document.createElement("strong");
       strong.textContent = token.slice(2, -2);
       target.appendChild(strong);
+    } else if (token.startsWith("~~") && token.endsWith("~~") && token.length > 4) {
+      const del = document.createElement("del");
+      del.textContent = token.slice(2, -2);
+      target.appendChild(del);
+    } else if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
+      const em = document.createElement("em");
+      em.textContent = token.slice(1, -1);
+      target.appendChild(em);
     } else {
       target.appendChild(document.createTextNode(token));
     }
@@ -607,10 +678,51 @@ function appendInlineNodes(target, lineText) {
   }
 }
 
+function splitTableRow(rowLine) {
+  let trimmed = rowLine.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  return trimmed.split("|").map((cell) => cell.trim());
+}
+
+function isTableSeparatorLine(line) {
+  const t = line.trim();
+  return t.includes("|") && /^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(t);
+}
+
+function appendHighlightedCode(codeEl, rawText) {
+  if (!rawText || rawText.length > 40000) {
+    codeEl.textContent = rawText;
+    return;
+  }
+  const tokenRe =
+    /(#[^\n]*|\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(\b\d+(?:\.\d+)?\b)|(\b(?:async|await|break|case|class|const|continue|def|default|del|elif|else|enum|except|export|extends|false|False|finally|for|from|function|if|import|in|interface|is|lambda|let|match|None|not|null|or|pass|raise|return|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|GROUP|ORDER|BY|LIMIT|switch|throw|true|True|try|type|typeof|undefined|var|while|with|yield)\b)/g;
+
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenRe.exec(rawText)) !== null) {
+    if (match.index > lastIndex) {
+      codeEl.appendChild(document.createTextNode(rawText.slice(lastIndex, match.index)));
+    }
+    const span = document.createElement("span");
+    if (match[1]) span.className = "tok-cmt";
+    else if (match[2]) span.className = "tok-str";
+    else if (match[3]) span.className = "tok-num";
+    else span.className = "tok-kw";
+    span.textContent = match[0];
+    codeEl.appendChild(span);
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < rawText.length) {
+    codeEl.appendChild(document.createTextNode(rawText.slice(lastIndex)));
+  }
+}
+
 function appendProseBlock(container, proseText) {
   const lines = proseText.split(/\r?\n/);
   let listEl = null;
   let listType = null;
+  let quoteBuffer = [];
   let paraBuffer = [];
 
   const flushPara = () => {
@@ -632,13 +744,84 @@ function appendProseBlock(container, proseText) {
     }
   };
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
+  const flushQuote = () => {
+    if (quoteBuffer.length === 0) return;
+    const bq = document.createElement("blockquote");
+    const p = document.createElement("p");
+    quoteBuffer.forEach((line, idx) => {
+      if (idx > 0) p.appendChild(document.createElement("br"));
+      appendInlineNodes(p, line);
+    });
+    bq.appendChild(p);
+    container.appendChild(bq);
+    quoteBuffer = [];
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
     if (!trimmed) {
       flushPara();
       flushList();
+      flushQuote();
       continue;
     }
+
+    if (/^(?:---|\*\*\*|___)$/.test(trimmed)) {
+      flushPara();
+      flushList();
+      flushQuote();
+      container.appendChild(document.createElement("hr"));
+      continue;
+    }
+
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      flushPara();
+      flushList();
+      flushQuote();
+      const wrap = document.createElement("div");
+      wrap.className = "md-table-wrap";
+      const table = document.createElement("table");
+      table.className = "md-table";
+
+      const thead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      const headers = splitTableRow(trimmed);
+      for (const hText of headers) {
+        const th = document.createElement("th");
+        appendInlineNodes(th, hText);
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      i += 2;
+      while (i < lines.length && lines[i].trim().includes("|")) {
+        const bodyRow = document.createElement("tr");
+        const cells = splitTableRow(lines[i].trim());
+        headers.forEach((_, colIdx) => {
+          const td = document.createElement("td");
+          appendInlineNodes(td, cells[colIdx] || "");
+          bodyRow.appendChild(td);
+        });
+        tbody.appendChild(bodyRow);
+        i += 1;
+      }
+      i -= 1;
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      container.appendChild(wrap);
+      continue;
+    }
+
+    const quoteMatch = trimmed.match(/^>\s?(.*)$/);
+    if (quoteMatch) {
+      flushPara();
+      flushList();
+      quoteBuffer.push(quoteMatch[1]);
+      continue;
+    }
+    flushQuote();
 
     const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
     if (headingMatch) {
@@ -685,6 +868,7 @@ function appendProseBlock(container, proseText) {
 
   flushPara();
   flushList();
+  flushQuote();
 }
 
 function renderMessageContent(container, text) {
@@ -734,7 +918,7 @@ function renderMessageContent(container, text) {
       pre.setAttribute("tabindex", "0");
       const code = document.createElement("code");
       code.id = codeId;
-      code.textContent = codeContent.replace(/\n$/, "");
+      appendHighlightedCode(code, codeContent.replace(/\n$/, ""));
       pre.appendChild(code);
 
       copyable.append(langBar, pre);
@@ -755,19 +939,222 @@ function clearChatBubbles() {
   if (empty) empty.hidden = false;
 }
 
-function appendChatBubble(role, content, metaSummary = "", traceDetail = "", triggerPrompt = "") {
+function renderAttachmentsTray() {
+  const tray = document.getElementById("attachments-tray");
+  if (!tray) return;
+  clearElement(tray);
+  if (pendingAttachments.length === 0) {
+    tray.hidden = true;
+    return;
+  }
+  tray.hidden = false;
+
+  pendingAttachments.forEach((att, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "att-chip";
+
+    if (att.data_url) {
+      const img = document.createElement("img");
+      img.className = "att-thumb";
+      img.src = att.data_url;
+      img.alt = att.name;
+      chip.appendChild(img);
+    }
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "att-name";
+    nameSpan.textContent = att.name;
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "att-remove";
+    removeBtn.setAttribute("aria-label", `Remove ${att.name}`);
+    removeBtn.textContent = "×";
+    removeBtn.addEventListener("click", () => {
+      pendingAttachments.splice(idx, 1);
+      renderAttachmentsTray();
+    });
+
+    chip.append(nameSpan, removeBtn);
+    tray.appendChild(chip);
+  });
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addAttachmentFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+
+  for (const file of files) {
+    if (pendingAttachments.length >= MAX_ATTACHMENTS) {
+      setStatus("chat-status", `Maximum ${MAX_ATTACHMENTS} attachments per message.`, true);
+      break;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setStatus("chat-status", `${file.name} exceeds 3.5 MB attachment limit.`, true);
+      continue;
+    }
+
+    const mime = (file.type || "").toLowerCase();
+    if (ALLOWED_IMAGE_MIMES.has(mime)) {
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        pendingAttachments.push({ name: file.name || "image.png", mime_type: mime, data_url: dataUrl });
+      } catch (err) {
+        setStatus("chat-status", err.message, true);
+      }
+      continue;
+    }
+
+    if (mime.startsWith("image/")) {
+      setStatus("chat-status", `Unsupported image format for ${file.name}. Use PNG, JPEG, WEBP, or GIF.`, true);
+      continue;
+    }
+
+    try {
+      const rawText = await file.text();
+      const textContent =
+        rawText.length > MAX_TEXT_CHARS
+          ? `${rawText.slice(0, MAX_TEXT_CHARS)}\n\n[Truncated to ${MAX_TEXT_CHARS} chars]`
+          : rawText;
+      pendingAttachments.push({
+        name: file.name || "snippet.txt",
+        mime_type: mime || "text/plain",
+        text_content: textContent,
+      });
+    } catch {
+      setStatus("chat-status", `Could not read ${file.name} as text.`, true);
+    }
+  }
+
+  renderAttachmentsTray();
+}
+
+function clearEditMode() {
+  editingTurnIndex = null;
+  const banner = document.getElementById("edit-banner");
+  if (banner) banner.hidden = true;
+}
+
+function startEditMessage(turnIndex) {
+  const entry = chatHistory[turnIndex];
+  if (!entry || entry.role !== "user") return;
+  editingTurnIndex = turnIndex;
+  const input = document.getElementById("chat-input");
+  const banner = document.getElementById("edit-banner");
+  if (input) {
+    input.value = entry.content || "";
+    if (input.parentNode?.dataset) input.parentNode.dataset.replicatedValue = input.value;
+    input.focus();
+  }
+  pendingAttachments = Array.isArray(entry.attachments) ? entry.attachments.map((a) => ({ ...a })) : [];
+  renderAttachmentsTray();
+  if (banner) banner.hidden = false;
+  setStatus("chat-status", "Editing previous turn — submit to resend cleanly.");
+}
+
+async function submitChatFeedback(requestId, rating, upBtn, downBtn, turnIndex) {
+  if (!requestId) return;
+  try {
+    const res = await fetch(`${API_BASE}/chat/feedback`, {
+      method: "POST",
+      headers: buildHeaders(true),
+      body: JSON.stringify({ request_id: requestId, rating }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    if (chatHistory[turnIndex]) chatHistory[turnIndex].feedback = rating;
+    upBtn.classList.toggle("active-fb", rating === "up");
+    downBtn.classList.toggle("active-fb", rating === "down");
+    upBtn.setAttribute("aria-pressed", String(rating === "up"));
+    downBtn.setAttribute("aria-pressed", String(rating === "down"));
+  } catch (err) {
+    setStatus("chat-status", `Feedback error: ${err.message}`, true);
+  }
+}
+
+function renderChatThreadFromHistory() {
+  clearChatBubbles();
+  let prevUser = "";
+  chatHistory.forEach((m, idx) => {
+    if (m.role === "user") {
+      prevUser = m.content || "";
+      appendChatBubble("user", m.content, "", "", "", {
+        attachments: m.attachments || [],
+        turnIndex: idx,
+      });
+    } else {
+      const meta = m.model_used
+        ? `${m.model_used} · ${(m.latency_ms || 0).toFixed(0)}ms · $${(m.cost_estimate || 0).toFixed(6)}`
+        : "Assistant";
+      const detail = m.strategy_used ? `Strategy: ${m.strategy_used}` : "";
+      appendChatBubble("assistant", m.content, meta, detail, prevUser, {
+        turnIndex: idx,
+        requestId: m.request_id || null,
+        feedback: m.feedback || null,
+      });
+    }
+  });
+}
+
+function appendChatBubble(role, content, metaSummary = "", traceDetail = "", triggerPrompt = "", options = {}) {
   const thread = document.getElementById("chat-thread");
   const empty = document.getElementById("chat-empty");
   if (empty) empty.hidden = true;
 
+  const turnIndex = Number.isInteger(options.turnIndex) ? options.turnIndex : -1;
   const bubble = document.createElement("article");
   bubble.className = `chat-msg ${role}`;
 
   if (role === "user") {
+    const atts = Array.isArray(options.attachments) ? options.attachments : [];
+    if (atts.length > 0) {
+      const attRow = document.createElement("div");
+      attRow.className = "user-attachments-row";
+      for (const att of atts) {
+        if (att.data_url) {
+          const img = document.createElement("img");
+          img.className = "user-att-img";
+          img.src = att.data_url;
+          img.alt = att.name || "Attached image";
+          attRow.appendChild(img);
+        } else {
+          const badge = document.createElement("span");
+          badge.className = "user-att-badge mono";
+          badge.textContent = att.name || "file";
+          attRow.appendChild(badge);
+        }
+      }
+      bubble.appendChild(attRow);
+    }
+
     const pill = document.createElement("div");
     pill.className = "user-bubble";
     pill.textContent = content;
     bubble.appendChild(pill);
+
+    if (turnIndex >= 0) {
+      const uActions = document.createElement("div");
+      uActions.className = "user-msg-actions";
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "msg-action-btn";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", () => startEditMessage(turnIndex));
+      uActions.appendChild(editBtn);
+      bubble.appendChild(uActions);
+    }
+
     thread.appendChild(bubble);
     thread.scrollTop = thread.scrollHeight;
     return { bubble };
@@ -831,6 +1218,72 @@ function appendChatBubble(role, content, metaSummary = "", traceDetail = "", tri
   copyWrap.append(copyBtn, tip);
   actions.appendChild(copyWrap);
 
+  const regenBtn = document.createElement("button");
+  regenBtn.type = "button";
+  regenBtn.className = "msg-action-btn";
+  regenBtn.textContent = "Regenerate";
+  regenBtn.hidden = turnIndex < 1;
+  regenBtn.addEventListener("click", () => {
+    const idx = Number.isInteger(bubble._turnIndex) ? bubble._turnIndex : turnIndex;
+    regenerateTurn(idx, null);
+  });
+  actions.appendChild(regenBtn);
+
+  const switchSel = document.createElement("select");
+  switchSel.className = "msg-retry-select";
+  switchSel.setAttribute("aria-label", "Retry with another model");
+  switchSel.hidden = turnIndex < 1;
+  const switchPlaceholder = document.createElement("option");
+  switchPlaceholder.value = "";
+  switchPlaceholder.textContent = "Switch model...";
+  switchSel.appendChild(switchPlaceholder);
+  for (const m of cachedModels) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = `${m.display_name} (${m.provider})`;
+    switchSel.appendChild(opt);
+  }
+  switchSel.addEventListener("change", () => {
+    const targetModel = switchSel.value;
+    switchSel.value = "";
+    if (!targetModel) return;
+    const idx = Number.isInteger(bubble._turnIndex) ? bubble._turnIndex : turnIndex;
+    regenerateTurn(idx, targetModel);
+  });
+  actions.appendChild(switchSel);
+
+  let currentRequestId = options.requestId || null;
+  const upBtn = document.createElement("button");
+  upBtn.type = "button";
+  upBtn.className = `msg-action-btn${options.feedback === "up" ? " active-fb" : ""}`;
+  upBtn.textContent = "👍";
+  upBtn.setAttribute("aria-label", "Good response");
+  upBtn.setAttribute("aria-pressed", String(options.feedback === "up"));
+
+  const downBtn = document.createElement("button");
+  downBtn.type = "button";
+  downBtn.className = `msg-action-btn${options.feedback === "down" ? " active-fb" : ""}`;
+  downBtn.textContent = "👎";
+  downBtn.setAttribute("aria-label", "Needs improvement");
+  downBtn.setAttribute("aria-pressed", String(options.feedback === "down"));
+
+  const syncFeedbackVisibility = () => {
+    const hasId = Boolean(currentRequestId);
+    upBtn.hidden = !hasId;
+    downBtn.hidden = !hasId;
+  };
+  syncFeedbackVisibility();
+
+  upBtn.addEventListener("click", () => {
+    const idx = Number.isInteger(bubble._turnIndex) ? bubble._turnIndex : turnIndex;
+    submitChatFeedback(currentRequestId, "up", upBtn, downBtn, idx);
+  });
+  downBtn.addEventListener("click", () => {
+    const idx = Number.isInteger(bubble._turnIndex) ? bubble._turnIndex : turnIndex;
+    submitChatFeedback(currentRequestId, "down", upBtn, downBtn, idx);
+  });
+  actions.append(upBtn, downBtn);
+
   if (triggerPrompt) {
     const arenaCompareBtn = document.createElement("button");
     arenaCompareBtn.type = "button";
@@ -844,55 +1297,43 @@ function appendChatBubble(role, content, metaSummary = "", traceDetail = "", tri
     actions.appendChild(arenaCompareBtn);
   }
 
+  bubble._turnIndex = turnIndex;
+  const attachRuntimeMetadata = (finalTurnIdx, requestId) => {
+    bubble._turnIndex = finalTurnIdx;
+    currentRequestId = requestId || currentRequestId;
+    regenBtn.hidden = finalTurnIdx < 1;
+    switchSel.hidden = finalTurnIdx < 1;
+    syncFeedbackVisibility();
+  };
+
   bubble.append(head, prose, actions);
   thread.appendChild(bubble);
   thread.scrollTop = thread.scrollHeight;
-  return { bubble, prose, traceSummary, traceBody };
+  return { bubble, prose, traceSummary, traceBody, attachRuntimeMetadata };
 }
 
-async function refreshSessionsList() {
+function renderSessionsList() {
   const list = document.getElementById("sessions-list");
+  const query = (document.getElementById("sessions-search")?.value || "").trim().toLowerCase();
   clearElement(list);
 
-  let serverSessions = [];
-  try {
-    const res = await fetch(`${API_BASE}/sessions`, { headers: buildHeaders(false) });
-    if (res.ok) serverSessions = await res.json();
-  } catch {
-    // Fallback to client mirror
-  }
+  const filtered = cachedSessions.filter((s) => {
+    if (!query) return true;
+    return (
+      (s.title || "").toLowerCase().includes(query) ||
+      (s.routing_policy || "").toLowerCase().includes(query)
+    );
+  });
 
-  const mirrorMap = readMirroredSessions();
-  const mergedMap = new Map();
-  for (const s of serverSessions) {
-    mergedMap.set(s.id, s);
-  }
-  for (const ms of Object.values(mirrorMap)) {
-    if (!mergedMap.has(ms.id)) {
-      mergedMap.set(ms.id, {
-        id: ms.id,
-        title: ms.title,
-        routing_policy: ms.routing_policy,
-        preferred_model: ms.preferred_model,
-        message_count: (ms.messages || []).length,
-        updated_at: ms.updated_at || "",
-      });
-    }
-  }
-
-  const sessions = Array.from(mergedMap.values()).sort((a, b) =>
-    (b.updated_at || "").localeCompare(a.updated_at || ""),
-  );
-
-  if (sessions.length === 0) {
+  if (filtered.length === 0) {
     const hint = document.createElement("p");
     hint.className = "hint";
-    hint.textContent = "No conversations yet.";
+    hint.textContent = cachedSessions.length === 0 ? "No conversations yet." : "No matching conversations.";
     list.appendChild(hint);
     return;
   }
 
-  for (const s of sessions) {
+  for (const s of filtered) {
     const row = document.createElement("div");
     row.className = "session-item";
 
@@ -912,6 +1353,47 @@ async function refreshSessionsList() {
     selectBtn.append(title, meta);
     selectBtn.addEventListener("click", () => loadSession(s.id));
 
+    const rowActions = document.createElement("div");
+    rowActions.className = "session-actions";
+
+    const renameBtn = document.createElement("button");
+    renameBtn.type = "button";
+    renameBtn.className = "session-rename-btn";
+    renameBtn.setAttribute("aria-label", `Rename ${s.title}`);
+    renameBtn.textContent = "✎";
+    renameBtn.addEventListener("click", () => {
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "session-rename-input";
+      inp.value = s.title;
+      inp.setAttribute("aria-label", "Conversation title");
+      let done = false;
+      const finish = async (save) => {
+        if (done) return;
+        done = true;
+        const nextTitle = inp.value.trim();
+        if (save && nextTitle && nextTitle !== s.title) {
+          await renameSession(s.id, nextTitle);
+        } else {
+          renderSessionsList();
+        }
+      };
+      inp.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          finish(true);
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          finish(false);
+        }
+      });
+      inp.addEventListener("blur", () => finish(true));
+      clearElement(row);
+      row.appendChild(inp);
+      inp.focus();
+      inp.select();
+    });
+
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "session-delete-btn";
@@ -919,9 +1401,68 @@ async function refreshSessionsList() {
     delBtn.textContent = "×";
     delBtn.addEventListener("click", () => deleteSession(s.id));
 
-    row.append(selectBtn, delBtn);
+    rowActions.append(renameBtn, delBtn);
+    row.append(selectBtn, rowActions);
     list.appendChild(row);
   }
+}
+
+async function renameSession(sessionId, newTitle) {
+  const clean = newTitle.trim().slice(0, 200);
+  if (!clean) {
+    renderSessionsList();
+    return;
+  }
+  const map = readMirroredSessions();
+  if (map[sessionId]) {
+    map[sessionId].title = clean;
+    writeMirroredSessions(map);
+  }
+  try {
+    await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      headers: buildHeaders(true),
+      body: JSON.stringify({ title: clean }),
+    });
+  } catch {
+    // Fallback mirror already updated
+  }
+  await refreshSessionsList();
+}
+
+async function refreshSessionsList() {
+  const reqSeq = ++sessionsFetchSeq;
+  let serverSessions = [];
+  try {
+    const res = await fetch(`${API_BASE}/sessions`, { headers: buildHeaders(false) });
+    if (res.ok) serverSessions = await res.json();
+  } catch {
+    // Fallback to client mirror
+  }
+  if (reqSeq !== sessionsFetchSeq) return;
+
+  const mirrorMap = readMirroredSessions();
+  const mergedMap = new Map();
+  for (const s of serverSessions) {
+    mergedMap.set(s.id, s);
+  }
+  for (const ms of Object.values(mirrorMap)) {
+    if (!mergedMap.has(ms.id)) {
+      mergedMap.set(ms.id, {
+        id: ms.id,
+        title: ms.title,
+        routing_policy: ms.routing_policy,
+        preferred_model: ms.preferred_model,
+        message_count: (ms.messages || []).length,
+        updated_at: ms.updated_at || "",
+      });
+    }
+  }
+
+  cachedSessions = Array.from(mergedMap.values()).sort((a, b) =>
+    (b.updated_at || "").localeCompare(a.updated_at || ""),
+  );
+  renderSessionsList();
 }
 
 async function createSessionIfNeeded() {
@@ -963,27 +1504,23 @@ async function loadSession(sessionId) {
     }
 
     activeSessionId = sess.id;
+    clearEditMode();
     document.getElementById("chat-system-prompt").value = sess.system_prompt || "";
     document.getElementById("chat-policy").value = sess.routing_policy || "balanced";
     document.getElementById("chat-model").value = sess.preferred_model || "";
 
     activateTab(document.getElementById("tab-btn-chat"));
-    clearChatBubbles();
-    chatHistory = [];
-    let prevUser = "";
-    for (const m of sess.messages || []) {
-      chatHistory.push({ role: m.role, content: m.content });
-      if (m.role === "user") {
-        prevUser = m.content;
-        appendChatBubble("user", m.content);
-      } else {
-        const meta = m.model_used
-          ? `${m.model_used} · ${(m.latency_ms || 0).toFixed(0)}ms · $${(m.cost_estimate || 0).toFixed(6)}`
-          : "Assistant";
-        const detail = m.strategy_used ? `Strategy: ${m.strategy_used}` : "";
-        appendChatBubble("assistant", m.content, meta, detail, prevUser);
-      }
-    }
+    chatHistory = (sess.messages || []).map((m) => ({
+      role: m.role,
+      content: m.content,
+      model_used: m.model_used || null,
+      strategy_used: m.strategy_used || "",
+      latency_ms: m.latency_ms || 0,
+      cost_estimate: m.cost_estimate || 0,
+      request_id: m.request_id || null,
+      feedback: m.feedback || null,
+    }));
+    renderChatThreadFromHistory();
     setStatus("chat-status", "");
     refreshSessionsList();
   } catch (err) {
@@ -1008,6 +1545,9 @@ async function deleteSession(sessionId) {
 function resetChatUI() {
   activeSessionId = null;
   chatHistory = [];
+  pendingAttachments = [];
+  renderAttachmentsTray();
+  clearEditMode();
   clearChatBubbles();
   setStatus("chat-status", "");
 }
@@ -1037,30 +1577,30 @@ function persistLocalTurnSnapshot(titleFallback, sysPrompt, policy, pref, assist
   syncMirroredSession(mirror);
 }
 
-async function handleChatSubmit(e) {
-  e.preventDefault();
+async function runChatTurn(opts = {}) {
   const input = document.getElementById("chat-input");
-  const text = input.value.trim();
-  if (!text) {
-    input.setCustomValidity("Enter a message.");
-    input.reportValidity();
-    return;
-  }
-  input.setCustomValidity("");
-
   const sendBtn = document.getElementById("chat-send-btn");
   const stopBtn = document.getElementById("chat-stop-btn");
+  if (sendBtn.disabled) return;
+
+  const reuseLastUser = Boolean(opts.reuseLastUser);
+  const replaceHistory = Boolean(opts.replaceHistory);
   const stream = document.getElementById("chat-stream-toggle").checked;
   const policy = document.getElementById("chat-policy").value;
-  const preferredModel = document.getElementById("chat-model").value || null;
+  const preferredModel = opts.modelOverride || document.getElementById("chat-model").value || null;
   const sysPrompt = document.getElementById("chat-system-prompt").value.trim();
+
+  const text = reuseLastUser
+    ? chatHistory[chatHistory.length - 1]?.content || ""
+    : opts.userText || "";
+  const msgAttachments = reuseLastUser
+    ? chatHistory[chatHistory.length - 1]?.attachments || []
+    : opts.userAttachments || [];
 
   sendBtn.disabled = true;
   sendBtn.hidden = true;
   stopBtn.hidden = !stream;
-  if (!stream) {
-    sendBtn.hidden = false;
-  }
+  if (!stream) sendBtn.hidden = false;
   setStatus("chat-status", stream ? "Streaming via gateway..." : "Routing request...");
 
   let pushedUserTurn = false;
@@ -1069,21 +1609,40 @@ async function handleChatSubmit(e) {
 
   try {
     const sessionId = await createSessionIfNeeded();
-    userBubbleRef = appendChatBubble("user", text);
-    chatHistory.push({ role: "user", content: text });
-    pushedUserTurn = true;
-    input.value = "";
-    if (input.parentNode?.dataset) input.parentNode.dataset.replicatedValue = "";
+    if (!reuseLastUser) {
+      const userTurnIdx = chatHistory.length;
+      chatHistory.push({
+        role: "user",
+        content: text,
+        ...(msgAttachments.length ? { attachments: msgAttachments } : {}),
+      });
+      userBubbleRef = appendChatBubble("user", text, "", "", "", {
+        attachments: msgAttachments,
+        turnIndex: userTurnIdx,
+      });
+      pushedUserTurn = true;
+      input.value = "";
+      if (input.parentNode?.dataset) input.parentNode.dataset.replicatedValue = "";
+      pendingAttachments = [];
+      renderAttachmentsTray();
+    }
 
     const payloadMessages = [];
     if (sysPrompt) payloadMessages.push({ role: "system", content: sysPrompt });
-    payloadMessages.push(...chatHistory);
+    for (const m of chatHistory) {
+      const item = { role: m.role, content: m.content };
+      if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+        item.attachments = m.attachments;
+      }
+      payloadMessages.push(item);
+    }
 
     const body = {
       messages: payloadMessages,
       session_id: sessionId,
       routing_policy: policy,
       stream,
+      replace_history: replaceHistory,
     };
     if (preferredModel) body.preferred_model = preferredModel;
 
@@ -1099,19 +1658,30 @@ async function handleChatSubmit(e) {
       }
       const data = await res.json();
       const assistantText = data.message.content;
-      chatHistory.push({ role: "assistant", content: assistantText });
+      const assistantTurnIdx = chatHistory.length;
+      chatHistory.push({
+        role: "assistant",
+        content: assistantText,
+        model_used: data.selected_model,
+        strategy_used: data.strategy_used,
+        latency_ms: data.latency_ms,
+        cost_estimate: data.estimated_cost,
+        request_id: data.request_id,
+      });
       appendChatBubble(
         "assistant",
         assistantText,
         `${data.selected_model} · ${data.latency_ms.toFixed(0)}ms · $${data.estimated_cost.toFixed(6)}`,
         `Strategy: ${data.strategy_used} · Intent: ${data.intent} (${data.complexity}) · Tokens: ${data.prompt_tokens}→${data.completion_tokens}`,
         text,
+        { turnIndex: assistantTurnIdx, requestId: data.request_id },
       );
       persistLocalTurnSnapshot(text, sysPrompt, policy, preferredModel, {
         model_used: data.selected_model,
         strategy_used: data.strategy_used,
         latency_ms: data.latency_ms,
         cost_estimate: data.estimated_cost,
+        request_id: data.request_id,
       });
       setStatus("chat-status", "");
     } else {
@@ -1127,14 +1697,17 @@ async function handleChatSubmit(e) {
         throw new Error(err.detail || `HTTP ${res.status}`);
       }
 
-      assistantRef = appendChatBubble("assistant", "", "Connecting to provider...", "", text);
-      const { prose, traceSummary, traceBody } = assistantRef;
+      assistantRef = appendChatBubble("assistant", "", "Connecting to provider...", "", text, {
+        turnIndex: -1,
+      });
+      const { prose, traceSummary, traceBody, attachRuntimeMetadata } = assistantRef;
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       let accumulated = "";
       let selectedModel = "";
       let strategyInfo = "";
+      let streamReqId = null;
       let doneMeta = null;
 
       while (true) {
@@ -1156,6 +1729,7 @@ async function handleChatSubmit(e) {
           const parsed = JSON.parse(dataLines.join("\n"));
 
           if (eventType === "meta") {
+            streamReqId = parsed.request_id || streamReqId;
             selectedModel = parsed.selected_model;
             strategyInfo = `${parsed.strategy_used} · Intent: ${parsed.intent} (${parsed.complexity})`;
             const flags = (parsed.guardrail_flags || []).length
@@ -1170,6 +1744,7 @@ async function handleChatSubmit(e) {
             thread.scrollTop = thread.scrollHeight;
           } else if (eventType === "done") {
             doneMeta = parsed;
+            streamReqId = parsed.request_id || streamReqId;
             traceSummary.textContent = `${selectedModel} · ${parsed.latency_ms.toFixed(0)}ms · ${parsed.tokens_per_second} tok/s · $${parsed.estimated_cost.toFixed(6)}`;
             traceBody.textContent = `${strategyInfo} · Tokens: ${parsed.prompt_tokens}→${parsed.completion_tokens} · ${parsed.is_mock ? "Simulated Mock" : "Live API"}`;
             setStatus("chat-status", "");
@@ -1179,12 +1754,23 @@ async function handleChatSubmit(e) {
         }
       }
       if (accumulated) {
-        chatHistory.push({ role: "assistant", content: accumulated });
+        const assistantTurnIdx = chatHistory.length;
+        chatHistory.push({
+          role: "assistant",
+          content: accumulated,
+          model_used: selectedModel,
+          strategy_used: strategyInfo,
+          latency_ms: doneMeta?.latency_ms || 0,
+          cost_estimate: doneMeta?.estimated_cost || 0,
+          request_id: streamReqId,
+        });
+        attachRuntimeMetadata?.(assistantTurnIdx, streamReqId);
         persistLocalTurnSnapshot(text, sysPrompt, policy, preferredModel, {
           model_used: selectedModel,
           strategy_used: strategyInfo,
           latency_ms: doneMeta?.latency_ms || 0,
           cost_estimate: doneMeta?.estimated_cost || 0,
+          request_id: streamReqId,
         });
       }
     }
@@ -1195,7 +1781,7 @@ async function handleChatSubmit(e) {
     if (err.name === "AbortError") {
       setStatus("chat-status", "Generation stopped.");
     } else {
-      if (assistantRef && !assistantRef.prose.querySelector("p, pre, ul, ol, h2, h3")) {
+      if (assistantRef && !assistantRef.prose.querySelector("p, pre, ul, ol, h2, h3, blockquote, table")) {
         assistantRef.bubble.remove();
       }
       if (pushedUserTurn && chatHistory.length && chatHistory[chatHistory.length - 1].role === "user") {
@@ -1207,6 +1793,8 @@ async function handleChatSubmit(e) {
         }
         input.value = text;
         if (input.parentNode?.dataset) input.parentNode.dataset.replicatedValue = text;
+        pendingAttachments = msgAttachments.map((a) => ({ ...a }));
+        renderAttachmentsTray();
       }
       setStatus("chat-status", `Chat failed: ${err.message}`, true);
     }
@@ -1216,6 +1804,45 @@ async function handleChatSubmit(e) {
     sendBtn.hidden = false;
     stopBtn.hidden = true;
   }
+}
+
+async function regenerateTurn(assistantTurnIndex, modelOverride = null) {
+  if (!Number.isInteger(assistantTurnIndex) || assistantTurnIndex < 1) return;
+  if (document.getElementById("chat-send-btn")?.disabled) return;
+  if (chatHistory[assistantTurnIndex - 1]?.role !== "user") return;
+  chatHistory = chatHistory.slice(0, assistantTurnIndex);
+  renderChatThreadFromHistory();
+  await runChatTurn({ reuseLastUser: true, replaceHistory: true, modelOverride });
+}
+
+async function handleChatSubmit(e) {
+  e.preventDefault();
+  const input = document.getElementById("chat-input");
+  let text = input.value.trim();
+  const attachmentsSnapshot = pendingAttachments.map((a) => ({ ...a }));
+  if (!text && attachmentsSnapshot.length > 0) {
+    text = "Please analyze the attached file(s).";
+  }
+  if (!text) {
+    input.setCustomValidity("Enter a message.");
+    input.reportValidity();
+    return;
+  }
+  input.setCustomValidity("");
+
+  let replaceHistory = false;
+  if (editingTurnIndex !== null && editingTurnIndex >= 0 && editingTurnIndex < chatHistory.length) {
+    chatHistory = chatHistory.slice(0, editingTurnIndex);
+    renderChatThreadFromHistory();
+    clearEditMode();
+    replaceHistory = true;
+  }
+
+  await runChatTurn({
+    userText: text,
+    userAttachments: attachmentsSnapshot,
+    replaceHistory,
+  });
 }
 
 /* ============================
@@ -1507,7 +2134,7 @@ async function loadProvidersStatus() {
       card.className = "overview-card";
 
       const top = document.createElement("div");
-      top.className = "badge-row";
+      top.className = "provider-card-header";
 
       const title = document.createElement("strong");
       title.textContent = p.provider.toUpperCase();
@@ -1515,15 +2142,24 @@ async function loadProvidersStatus() {
       const badge = document.createElement("span");
       const isCloudLocalDisabled = p.provider === "local" && gatewayEnv.isServerless && !p.active;
       badge.className = `badge ${p.active ? "ok" : isCloudLocalDisabled ? "warn" : ""}`;
-      badge.textContent = p.active ? "ACTIVE" : isCloudLocalDisabled ? "LOCALHOST ONLY" : "MOCK / DEMO";
+      badge.textContent = p.active ? "ACTIVE" : isCloudLocalDisabled ? "LOCAL ONLY" : "MOCK";
 
       top.append(title, badge);
 
       const countEl = document.createElement("div");
       countEl.className = "overview-label";
-      countEl.textContent = `${p.model_count} models · ${p.endpoint_hint}`;
+      countEl.textContent = `${p.model_count} model${p.model_count === 1 ? "" : "s"}`;
 
-      card.append(top, countEl);
+      const hostEl = document.createElement("span");
+      hostEl.className = "provider-host mono";
+      hostEl.title = p.endpoint_hint;
+      try {
+        hostEl.textContent = new URL(p.endpoint_hint).host;
+      } catch {
+        hostEl.textContent = p.endpoint_hint;
+      }
+
+      card.append(top, countEl, hostEl);
       grid.appendChild(card);
     }
   } catch (err) {
@@ -1531,17 +2167,17 @@ async function loadProvidersStatus() {
   }
 }
 
-async function handleTestProviderKey(providerName, buttonEl) {
+async function handleTestProviderKey(providerName, buttonEl, statusElId = "providers-status", customInputId = null) {
   const cfg = BYOK_STORAGE_KEYS[providerName];
   if (cfg) {
-    const inp = document.getElementById(cfg.inputId);
+    const inp = document.getElementById(customInputId || cfg.inputId);
     if (inp) setByokValue(cfg.storage, inp.value.trim());
   }
 
   buttonEl.disabled = true;
   const orig = buttonEl.textContent;
   buttonEl.textContent = "...";
-  setStatus("providers-status", `Verifying ${providerName.toUpperCase()} key...`);
+  setStatus(statusElId, `Verifying ${providerName.toUpperCase()} key...`);
 
   try {
     const res = await fetch(`${API_BASE}/models/providers/test`, {
@@ -1554,11 +2190,11 @@ async function handleTestProviderKey(providerName, buttonEl) {
       throw new Error(errBody.detail || `HTTP ${res.status}`);
     }
     const data = await res.json();
-    setStatus("providers-status", data.message, !data.ok);
+    setStatus(statusElId, data.message, !data.ok);
     await checkHealth();
     await loadProvidersStatus();
   } catch (err) {
-    setStatus("providers-status", `Key test failed: ${err.message}`, true);
+    setStatus(statusElId, `Key test failed: ${err.message}`, true);
   } finally {
     buttonEl.disabled = false;
     buttonEl.textContent = orig;
@@ -1749,6 +2385,12 @@ async function loadMetrics() {
       createOverviewCard("Fallback Rate", `${(data.fallback_rate * 100).toFixed(1)}%`),
       createOverviewCard("Today Spend", `$${data.daily_spend_usd.toFixed(6)}`),
       createOverviewCard("Total Est. Cost", `$${data.total_cost.toFixed(6)}`),
+      createOverviewCard(
+        "User Feedback",
+        data.feedback_count > 0 && data.feedback_positive_rate !== null
+          ? `${(data.feedback_positive_rate * 100).toFixed(0)}% + (${data.feedback_count})`
+          : "No ratings",
+      ),
     );
 
     if (data.daily_budget_usd && data.daily_budget_usd > 0) {
@@ -2047,10 +2689,36 @@ async function loadModels() {
   }
 }
 
+function syncByokInputsFromStorage() {
+  const remember = shouldRememberByok();
+  const remMain = document.getElementById("byok-remember-toggle");
+  const remDlg = document.getElementById("dlg-remember-toggle");
+  if (remMain) remMain.checked = remember;
+  if (remDlg) remDlg.checked = remember;
+
+  for (const [provider, cfg] of Object.entries(BYOK_STORAGE_KEYS)) {
+    const val = getByokValue(cfg.storage);
+    const mainEl = document.getElementById(cfg.inputId);
+    const dlgEl = document.getElementById(DLG_BYOK_INPUTS[provider]);
+    if (mainEl) mainEl.value = val;
+    if (dlgEl) dlgEl.value = val;
+  }
+}
+
 /* ============================
  * INIT
  * ============================ */
 document.addEventListener("DOMContentLoaded", () => {
+  // Workbench toggle state
+  setWorkbenchExpanded(safeStorageGet(window.localStorage, WORKBENCH_OPEN_KEY) === "1", false);
+  document.getElementById("dev-mode-toggle")?.addEventListener("click", () => {
+    const nav = document.getElementById("workbench-nav");
+    setWorkbenchExpanded(Boolean(nav?.hidden), true);
+  });
+
+  // Sidebar search filter
+  document.getElementById("sessions-search")?.addEventListener("input", renderSessionsList);
+
   // Sidebar & Drawer bindings
   document.getElementById("sidebar-collapse-btn")?.addEventListener("click", () => {
     if (isMobileViewport()) closeMobileDrawer(true);
@@ -2067,17 +2735,54 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // Native Quick BYOK <dialog> + light-dismiss fallback
+  const keysDialog = document.getElementById("keys-quick-dialog");
+  const openKeysQuickDialog = () => {
+    if (!keysDialog || typeof keysDialog.showModal !== "function") {
+      activateTab(document.getElementById("tab-btn-providers"));
+      return;
+    }
+    syncByokInputsFromStorage();
+    setStatus("dialog-keys-status", "");
+    keysDialog.returnValue = "";
+    keysDialog.showModal();
+  };
+
+  if (keysDialog) {
+    keysDialog.addEventListener("close", () => {
+      keysDialog.returnValue = "";
+    });
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      let downOutside = false;
+      const outsideRect = (el, x, y) => {
+        const r = el.getBoundingClientRect();
+        return x < r.left || x > r.right || y < r.top || y > r.bottom;
+      };
+      keysDialog.addEventListener("pointerdown", (ev) => {
+        downOutside = outsideRect(keysDialog, ev.clientX, ev.clientY);
+      });
+      keysDialog.addEventListener("pointerup", (ev) => {
+        if (downOutside && outsideRect(keysDialog, ev.clientX, ev.clientY)) {
+          keysDialog.close("dismiss");
+        }
+        downOutside = false;
+      });
+    }
+  }
+
+  document.getElementById("keys-dialog-close-btn")?.addEventListener("click", () => {
+    keysDialog?.close("cancel");
+  });
+  document.getElementById("dialog-open-full-providers")?.addEventListener("click", () => {
+    keysDialog?.close("navigate");
+    activateTab(document.getElementById("tab-btn-providers"));
+  });
+
   // Theme & Demo / Provider shortcut CTA bindings
   document.getElementById("theme-toggle-btn")?.addEventListener("click", toggleColorScheme);
-  document.getElementById("footer-keys-btn")?.addEventListener("click", () => {
-    activateTab(document.getElementById("tab-btn-providers"));
-  });
-  document.getElementById("demo-cta-btn")?.addEventListener("click", () => {
-    activateTab(document.getElementById("tab-btn-providers"));
-  });
-  document.getElementById("hero-connect-keys-btn")?.addEventListener("click", () => {
-    activateTab(document.getElementById("tab-btn-providers"));
-  });
+  document.getElementById("footer-keys-btn")?.addEventListener("click", openKeysQuickDialog);
+  document.getElementById("demo-cta-btn")?.addEventListener("click", openKeysQuickDialog);
+  document.getElementById("hero-connect-keys-btn")?.addEventListener("click", openKeysQuickDialog);
 
   // Starter chips in empty Chat hero
   document.querySelectorAll(".starter-chip").forEach((chip) => {
@@ -2093,6 +2798,8 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // Gateway API Key bar
+  const apiKeyBar = document.getElementById("api-key-bar");
+  apiKeyBar?.addEventListener("submit", (e) => e.preventDefault());
   const apiKeyInput = document.getElementById("api-key-input");
   if (apiKeyInput) {
     apiKeyInput.value = getStoredApiKey();
@@ -2106,24 +2813,25 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Hydrate BYOK fields & bindings
-  const rememberToggle = document.getElementById("byok-remember-toggle");
-  if (rememberToggle) {
-    rememberToggle.checked = shouldRememberByok();
-    rememberToggle.addEventListener("change", () => {
-      if (rememberToggle.checked) safeStorageSet(window.localStorage, REMEMBER_BYOK_KEY, "1");
-      else safeStorageRemove(window.localStorage, REMEMBER_BYOK_KEY);
-      for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
-        const el = document.getElementById(cfg.inputId);
-        if (el) setByokValue(cfg.storage, el.value.trim());
-      }
-    });
-  }
+  // Hydrate BYOK fields & bindings (tab + quick dialog synced)
+  const applyRememberToggle = (checked) => {
+    if (checked) safeStorageSet(window.localStorage, REMEMBER_BYOK_KEY, "1");
+    else safeStorageRemove(window.localStorage, REMEMBER_BYOK_KEY);
+    for (const [provider, cfg] of Object.entries(BYOK_STORAGE_KEYS)) {
+      const el = document.getElementById(cfg.inputId) || document.getElementById(DLG_BYOK_INPUTS[provider]);
+      if (el) setByokValue(cfg.storage, el.value.trim());
+    }
+    syncByokInputsFromStorage();
+  };
 
-  for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
-    const el = document.getElementById(cfg.inputId);
-    if (el) el.value = getByokValue(cfg.storage);
-  }
+  document.getElementById("byok-remember-toggle")?.addEventListener("change", (e) => {
+    applyRememberToggle(e.target.checked);
+  });
+  document.getElementById("dlg-remember-toggle")?.addEventListener("change", (e) => {
+    applyRememberToggle(e.target.checked);
+  });
+
+  syncByokInputsFromStorage();
 
   document.getElementById("byok-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -2131,6 +2839,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const el = document.getElementById(cfg.inputId);
       if (el) setByokValue(cfg.storage, el.value.trim());
     }
+    syncByokInputsFromStorage();
     setStatus(
       "providers-status",
       shouldRememberByok()
@@ -2141,20 +2850,64 @@ document.addEventListener("DOMContentLoaded", () => {
     await loadProvidersStatus();
   });
 
-  document.getElementById("clear-byok-btn").addEventListener("click", async () => {
-    for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
+  document.getElementById("keys-dialog-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    for (const [provider, cfg] of Object.entries(BYOK_STORAGE_KEYS)) {
+      const el = document.getElementById(DLG_BYOK_INPUTS[provider]);
+      if (el) setByokValue(cfg.storage, el.value.trim());
+    }
+    syncByokInputsFromStorage();
+    await checkHealth();
+    await populateModelSelects();
+    keysDialog?.close("saved");
+    setStatus("chat-status", "Provider API keys saved.");
+  });
+
+  const clearAllByokKeys = async (statusId) => {
+    for (const [provider, cfg] of Object.entries(BYOK_STORAGE_KEYS)) {
       safeStorageRemove(window.sessionStorage, cfg.storage);
       safeStorageRemove(window.localStorage, cfg.storage);
-      const el = document.getElementById(cfg.inputId);
-      if (el) el.value = "";
+      const mainEl = document.getElementById(cfg.inputId);
+      const dlgEl = document.getElementById(DLG_BYOK_INPUTS[provider]);
+      if (mainEl) mainEl.value = "";
+      if (dlgEl) dlgEl.value = "";
     }
-    setStatus("providers-status", "All saved API keys cleared.");
+    setStatus(statusId, "All saved API keys cleared.");
     await checkHealth();
     await loadProvidersStatus();
-  });
+  };
+
+  document.getElementById("clear-byok-btn").addEventListener("click", () => clearAllByokKeys("providers-status"));
+  document.getElementById("dlg-clear-keys-btn")?.addEventListener("click", () => clearAllByokKeys("dialog-keys-status"));
 
   document.querySelectorAll(".test-key-btn").forEach((btn) => {
     btn.addEventListener("click", () => handleTestProviderKey(btn.dataset.provider, btn));
+  });
+  document.querySelectorAll(".dlg-test-key-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = btn.dataset.dlgProvider;
+      handleTestProviderKey(p, btn, "dialog-keys-status", DLG_BYOK_INPUTS[p]);
+    });
+  });
+
+  // Multimodal attachments & edit mode bindings
+  document.getElementById("attach-btn")?.addEventListener("click", () => {
+    document.getElementById("chat-file-input")?.click();
+  });
+  document.getElementById("chat-file-input")?.addEventListener("change", async (e) => {
+    await addAttachmentFiles(e.target.files);
+    e.target.value = "";
+  });
+  document.getElementById("edit-cancel-btn")?.addEventListener("click", () => {
+    clearEditMode();
+    const input = document.getElementById("chat-input");
+    if (input) {
+      input.value = "";
+      if (input.parentNode?.dataset) input.parentNode.dataset.replicatedValue = "";
+    }
+    pendingAttachments = [];
+    renderAttachmentsTray();
+    setStatus("chat-status", "");
   });
 
   // Local discovery & custom model forms
@@ -2183,6 +2936,21 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
       chatForm.requestSubmit();
+    }
+  });
+  chatInput.addEventListener("paste", async (e) => {
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      await addAttachmentFiles(files);
+    }
+  });
+  chatForm.addEventListener("dragover", (e) => {
+    e.preventDefault();
+  });
+  chatForm.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    if (e.dataTransfer?.files?.length) {
+      await addAttachmentFiles(e.dataTransfer.files);
     }
   });
   chatForm.addEventListener("submit", handleChatSubmit);

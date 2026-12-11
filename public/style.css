@@ -1,6 +1,6 @@
 @property --icon-start {
   syntax: "*";
-  inherits: false;
+  inherits: true;
 }
 
 :root {
@@ -377,6 +377,64 @@ body.sidebar-collapsed .sidebar {
   font-weight: 600;
 }
 
+.workbench-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  min-block-size: 32px;
+  padding: 0.35rem 0.65rem;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.workbench-toggle:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-main);
+}
+
+.workbench-chevron {
+  display: inline-block;
+  inline-size: 0.95em;
+  block-size: 0.95em;
+  background-color: currentColor;
+  mask: var(--icon-chevron) no-repeat center / contain;
+  rotate: -90deg;
+}
+
+.workbench-toggle[aria-expanded="true"] .workbench-chevron {
+  rotate: 0deg;
+}
+
+.workbench-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.sidebar-search {
+  font: inherit;
+  font-size: 0.82rem;
+  min-block-size: 34px;
+  padding: 0.25rem 0.65rem;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background-color: var(--bg-canvas);
+  color: var(--text-main);
+}
+
+.sidebar-search:focus {
+  border-color: var(--accent);
+}
+
 .sidebar-sessions-wrap {
   flex: 1;
   min-block-size: 0;
@@ -449,10 +507,17 @@ body.sidebar-collapsed .sidebar {
   color: var(--text-muted);
 }
 
+.session-actions {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.session-rename-btn,
 .session-delete-btn {
   flex: none;
-  min-inline-size: 30px;
-  min-block-size: 30px;
+  min-inline-size: 28px;
+  min-block-size: 28px;
   border-radius: 8px;
   border: 0;
   background: transparent;
@@ -461,13 +526,31 @@ body.sidebar-collapsed .sidebar {
   cursor: pointer;
 }
 
+.session-item:hover .session-rename-btn,
+.session-item:focus-within .session-rename-btn,
 .session-item:hover .session-delete-btn,
 .session-item:focus-within .session-delete-btn {
   opacity: 1;
 }
 
+.session-rename-btn:hover {
+  color: var(--accent);
+}
+
 .session-delete-btn:hover {
   color: var(--err);
+}
+
+.session-rename-input {
+  flex: 1;
+  min-inline-size: 0;
+  font: inherit;
+  font-size: 0.84rem;
+  padding: 0.28rem 0.5rem;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background-color: var(--bg-canvas);
+  color: var(--text-main);
 }
 
 .sidebar-footer {
@@ -769,13 +852,23 @@ pre:focus-visible,
   font-size: 0.84rem;
 }
 
+.hero-notice > span {
+  flex: 1 1 280px;
+}
+
 .starter-chips {
   width: 100%;
   max-inline-size: 680px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 0.6rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
   margin-top: 0.25rem;
+}
+
+@media (max-width: 600px) {
+  .starter-chips {
+    grid-template-columns: 1fr;
+  }
 }
 
 .starter-chip {
@@ -933,6 +1026,101 @@ pre:focus-visible,
   gap: 0.3rem;
 }
 
+.assistant-prose blockquote {
+  margin: 0;
+  padding: 0.35rem 0.85rem;
+  border-inline-start: 3px solid var(--accent);
+  background-color: var(--bg-surface);
+  border-radius: 0 10px 10px 0;
+  color: var(--text-muted);
+}
+
+.assistant-prose hr {
+  border: 0;
+  border-top: 1px solid var(--hairline);
+  margin: 0.25rem 0;
+  width: 100%;
+}
+
+.assistant-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background-color: var(--bg-surface);
+}
+
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+
+.md-table th,
+.md-table td {
+  padding: 0.45rem 0.7rem;
+  border-bottom: 1px solid var(--hairline);
+  text-align: start;
+}
+
+.md-table th {
+  font-weight: 600;
+  background-color: var(--bg-hover);
+}
+
+.md-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.tok-kw { color: var(--accent); font-weight: 600; }
+.tok-str { color: var(--ok); }
+.tok-num { color: var(--warn); }
+.tok-cmt { color: var(--text-muted); font-style: italic; }
+
+.user-attachments-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.4rem;
+  max-inline-size: min(82%, 62ch);
+}
+
+.user-att-img {
+  max-inline-size: 220px;
+  max-block-size: 160px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  object-fit: cover;
+  display: block;
+}
+
+.user-att-badge {
+  font-size: 0.76rem;
+  padding: 0.24rem 0.58rem;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background-color: var(--bg-surface);
+  color: var(--text-muted);
+}
+
+.user-msg-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.35rem;
+  opacity: 0.75;
+  transition: opacity 0.15s ease;
+}
+
+.chat-msg.user:hover .user-msg-actions,
+.chat-msg.user:focus-within .user-msg-actions {
+  opacity: 1;
+}
+
 .inline-code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.88em;
@@ -954,9 +1142,10 @@ pre:focus-visible,
 .msg-actions-row {
   padding-inline-start: 2rem;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.45rem;
-  opacity: 0.8;
+  opacity: 0.88;
 }
 
 @media (max-width: 600px) {
@@ -980,6 +1169,83 @@ pre:focus-visible,
 .msg-action-btn:hover {
   color: var(--text-main);
   background-color: var(--bg-hover);
+}
+
+.msg-action-btn.active-fb {
+  border-color: var(--accent);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.msg-retry-select {
+  font: inherit;
+  font-size: 0.75rem;
+  padding: 0.2rem 0.5rem;
+  min-block-size: 26px;
+  max-inline-size: 165px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background-color: var(--bg-surface);
+  color: var(--text-muted);
+}
+
+.edit-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.35rem 0.85rem;
+  border-radius: 12px;
+  border: 1px solid color-mix(in oklab, var(--accent) 45%, var(--hairline));
+  background-color: var(--accent-soft);
+  color: var(--text-main);
+  font-size: 0.8rem;
+}
+
+.attachments-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  padding-bottom: 0.25rem;
+}
+
+.att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.22rem 0.5rem;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background-color: var(--bg-canvas);
+  font-size: 0.78rem;
+  max-inline-size: 220px;
+}
+
+.att-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex: none;
+}
+
+.att-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.att-remove {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 0.2rem;
+  font-size: 0.9rem;
+}
+
+.att-remove:hover {
+  color: var(--err);
 }
 
 /* ===================== FLOATING PILL COMPOSER ===================== */
@@ -1612,8 +1878,20 @@ button:disabled {
   color: var(--text-muted);
 }
 
+.form-status:not(:empty) {
+  padding: 0.5rem 0.8rem;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background-color: var(--bg-surface);
+}
+
 .form-status.error {
   color: var(--err);
+}
+
+.form-status.error:not(:empty) {
+  border-color: color-mix(in oklab, var(--err) 45%, var(--hairline));
+  background-color: color-mix(in oklab, var(--err) 8%, var(--bg-surface));
 }
 
 /* Copyable Code Blocks */
@@ -1803,6 +2081,10 @@ progress.score-progress::-moz-progress-bar {
   margin-bottom: 0.45rem;
 }
 
+.copyable > .response-text {
+  padding-inline-end: 3.1rem;
+}
+
 .response-text {
   margin: 0;
   padding: 0.85rem;
@@ -1899,11 +2181,52 @@ progress.score-progress::-moz-progress-bar {
   gap: 0.65rem;
 }
 
+.providers-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+@media (max-width: 1120px) {
+  .providers-grid {
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  }
+}
+
+.provider-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: nowrap;
+}
+
+.provider-card-header strong {
+  font-size: 0.88rem;
+  white-space: nowrap;
+}
+
+.provider-host {
+  display: block;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .latency-bar-row {
   display: grid;
-  grid-template-columns: minmax(120px, 220px) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(140px, 265px) minmax(0, 1fr) auto;
   align-items: center;
   gap: 0.75rem;
+}
+
+.latency-bar-row > .mono {
+  font-size: 0.84rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 @media (max-width: 640px) {
@@ -1975,6 +2298,22 @@ progress.score-progress::-moz-progress-bar {
   font-size: 0.84rem;
 }
 
+.circuit-pill-card .badge-row {
+  flex-wrap: nowrap;
+}
+
+.circuit-pill-card .badge-row strong {
+  font-size: 0.84rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-card .form-actions {
+  margin-top: auto;
+  padding-top: 0.35rem;
+}
+
 .models-filter-bar {
   display: flex;
   flex-wrap: wrap;
@@ -1982,7 +2321,7 @@ progress.score-progress::-moz-progress-bar {
 }
 
 .models-filter-bar input {
-  min-width: 210px;
+  min-width: 245px;
   flex: 2;
 }
 
@@ -2096,4 +2435,61 @@ progress.score-progress::-moz-progress-bar {
     border-color: ButtonBorder;
     box-shadow: none;
   }
+}
+
+/* Native Quick BYOK Modal (<dialog>) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(0 0 0 / 0.58);
+  backdrop-filter: blur(4px);
+}
+
+.keys-dialog {
+  width: min(560px, 92dvw);
+  max-height: 88dvh;
+  margin: auto;
+  padding: 0;
+  border-radius: 18px;
+  border: 1px solid var(--control-border);
+  background-color: var(--bg-surface);
+  color: var(--text-main);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 0.45);
+}
+
+.dialog-surface {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  padding: 1.2rem;
+}
+
+.dialog-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.dialog-header h1 {
+  margin: 0 0 0.2rem;
+  font-size: 1.08rem;
+}
+
+.dialog-header .hint {
+  margin: 0;
+}
+
+.dialog-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding-top: 0.4rem;
+  border-top: 1px solid var(--hairline);
 }

@@ -47,18 +47,22 @@ def _spec_to_info(m: ModelSpec, request: Request) -> ModelInfo:
 @router.get("", response_model=List[ModelInfo])
 async def list_models(
     request: Request,
+    db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
 ) -> List[ModelInfo]:
     """List all built-in, custom, and discovered local models."""
+    await CustomModelService.sync_from_db(db)
     return [_spec_to_info(m, request) for m in model_registry.list_models()]
 
 
 @router.get("/providers", response_model=List[ProviderStatusItem])
 async def list_providers_status(
     request: Request,
+    db: AsyncSession = Depends(get_db),
     _: str | None = Depends(require_api_key),
 ) -> List[ProviderStatusItem]:
     """Report configuration and active status for all 5 providers."""
+    await CustomModelService.sync_from_db(db)
     settings = get_settings()
     providers = get_providers(request)
     byok = extract_provider_keys(request)

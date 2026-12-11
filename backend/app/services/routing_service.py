@@ -29,6 +29,8 @@ from backend.app.schemas.routing import (
     RouteAnalyzeResponse,
     ShadowComparisonSchema,
 )
+from backend.app.services.model_service import CustomModelService
+from backend.app.services.monitoring_service import MonitoringService
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +73,8 @@ class RoutingService:
         effective_prompt = guard.sanitized_text
 
         await enforce_daily_budget(self.db)
+        await CustomModelService.sync_from_db(self.db)
+        telemetry_hints = await MonitoringService.get_telemetry_hints(self.db)
 
         live_providers = self._live_providers()
         try:
@@ -81,6 +85,7 @@ class RoutingService:
                 routing_policy=request.routing_policy,
                 max_cost_usd=request.max_cost_usd,
                 live_providers=live_providers,
+                telemetry_hints=telemetry_hints,
             )
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -306,6 +311,8 @@ class RoutingService:
         effective_prompt = guard.sanitized_text
 
         await enforce_daily_budget(self.db)
+        await CustomModelService.sync_from_db(self.db)
+        telemetry_hints = await MonitoringService.get_telemetry_hints(self.db)
 
         specs: List[ModelSpec] = []
         if request.models:
@@ -320,6 +327,7 @@ class RoutingService:
                 prompt=effective_prompt,
                 max_tokens=request.max_tokens,
                 live_providers=self._live_providers(),
+                telemetry_hints=telemetry_hints,
             )
             specs = plan.ranked_candidates[:3]
 

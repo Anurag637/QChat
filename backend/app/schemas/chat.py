@@ -1,11 +1,34 @@
-from typing import List, Optional
+import re
+from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+_IMAGE_DATA_URL_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$")
+
+
+class ChatAttachment(BaseModel):
+    """Safe multimodal attachment: either a base64 image data URL or small text/code snippet."""
+
+    name: str = Field(..., min_length=1, max_length=160)
+    mime_type: str = Field(..., min_length=3, max_length=100)
+    data_url: Optional[str] = Field(default=None, max_length=5_500_000)
+    text_content: Optional[str] = Field(default=None, max_length=120_000)
+
+    @field_validator("data_url")
+    @classmethod
+    def _validate_image_data_url(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not _IMAGE_DATA_URL_RE.match(cleaned):
+            raise ValueError("Only base64 PNG/JPEG/WEBP/GIF data URLs are allowed for image attachments.")
+        return cleaned
 
 
 class ChatMessagePayload(BaseModel):
     role: str = Field(..., pattern="^(system|user|assistant)$")
     content: str = Field(..., min_length=1, max_length=32000)
+    attachments: List[ChatAttachment] = Field(default_factory=list, max_length=5)
 
 
 class ChatCompletionRequest(BaseModel):
@@ -16,6 +39,7 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int = Field(default=1024, ge=16, le=8192)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     stream: bool = False
+    replace_history: bool = False
 
 
 class ChatCompletionResponse(BaseModel):
@@ -41,6 +65,15 @@ class ChatSessionCreateRequest(BaseModel):
     system_prompt: str = Field(default="", max_length=8000)
     preferred_model: Optional[str] = None
     routing_policy: str = Field(default="balanced")
+
+
+class ChatSessionUpdateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+
+
+class ChatFeedbackRequest(BaseModel):
+    request_id: str = Field(..., min_length=4, max_length=64)
+    rating: Literal["up", "down"]
 
 
 class ChatMessageRecord(BaseModel):

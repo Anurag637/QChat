@@ -36,6 +36,7 @@ class InferenceLog(Base):
     shadow_model = Column(String(128), nullable=True)
     shadow_latency_ms = Column(Float, nullable=True)
     shadow_cost = Column(Float, nullable=True)
+    feedback = Column(String(16), nullable=True)
 
 
 class ChatSession(Base):

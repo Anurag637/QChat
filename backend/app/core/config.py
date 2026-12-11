@@ -25,8 +25,9 @@ class Settings(BaseSettings):
     VERSION: str = "3.1.0"
     API_V1_PREFIX: str = "/api/v1"
 
-    # Optional API key protection. When unset, gateway runs in open local/demo mode.
+    # Optional API key protection (single key or comma-separated multi-user keys). When unset, gateway runs in open demo mode.
     API_KEY: Optional[str] = None
+    API_KEYS: Optional[str] = None
     ALLOW_CLIENT_PROVIDER_KEYS: bool = True
 
     # Upstream Cloud Provider API Keys (unset => simulated mock fallback unless BYOK header supplied)
@@ -77,6 +78,18 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @property
+    def resolved_api_keys(self) -> List[str]:
+        keys: List[str] = []
+        if self.API_KEY and self.API_KEY.strip():
+            keys.append(self.API_KEY.strip())
+        if self.API_KEYS:
+            for item in self.API_KEYS.split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in keys:
+                    keys.append(cleaned)
+        return keys
 
     @property
     def resolved_google_api_key(self) -> Optional[str]:

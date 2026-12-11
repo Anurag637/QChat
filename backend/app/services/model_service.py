@@ -19,7 +19,16 @@ class CustomModelService:
 
     @staticmethod
     async def load_from_db(db: AsyncSession) -> None:
+        await CustomModelService.sync_from_db(db)
+
+    @staticmethod
+    async def sync_from_db(db: AsyncSession) -> None:
+        """Synchronize in-memory custom models with persisted DB records across instances."""
         rows = (await db.execute(select(CustomModel))).scalars().all()
+        db_ids = {row.id for row in rows}
+        for existing in model_registry.list_models():
+            if existing.is_custom and existing.id not in db_ids:
+                model_registry.unregister(existing.id)
         for row in rows:
             model_registry.register(
                 ModelSpec(

@@ -41,22 +41,46 @@
         <button type="button" role="tab" id="tab-btn-chat" class="nav-item icon-start" aria-selected="true">
           <span>Chat Studio</span>
         </button>
-        <button type="button" role="tab" id="tab-btn-lab" class="nav-item icon-start" aria-selected="false">
-          <span>Routing &amp; Arena</span>
+
+        <button
+          type="button"
+          id="dev-mode-toggle"
+          class="workbench-toggle"
+          aria-expanded="false"
+          aria-controls="workbench-nav"
+        >
+          <span>Developer Workbench</span>
+          <span class="workbench-chevron" aria-hidden="true"></span>
         </button>
-        <button type="button" role="tab" id="tab-btn-providers" class="nav-item icon-start" aria-selected="false">
-          <span>API Keys &amp; Local</span>
-        </button>
-        <button type="button" role="tab" id="tab-btn-metrics" class="nav-item icon-start" aria-selected="false">
-          <span>Observability</span>
-        </button>
-        <button type="button" role="tab" id="tab-btn-models" class="nav-item icon-start" aria-selected="false">
-          <span>Models Registry</span>
-        </button>
+
+        <div id="workbench-nav" class="workbench-nav" hidden>
+          <button type="button" role="tab" id="tab-btn-lab" class="nav-item icon-start" aria-selected="false">
+            <span>Routing &amp; Arena</span>
+          </button>
+          <button type="button" role="tab" id="tab-btn-providers" class="nav-item icon-start" aria-selected="false">
+            <span>API Keys &amp; Local</span>
+          </button>
+          <button type="button" role="tab" id="tab-btn-metrics" class="nav-item icon-start" aria-selected="false">
+            <span>Observability</span>
+          </button>
+          <button type="button" role="tab" id="tab-btn-models" class="nav-item icon-start" aria-selected="false">
+            <span>Models Registry</span>
+          </button>
+        </div>
       </nav>
 
       <div class="sidebar-sessions-wrap">
         <div class="sidebar-section-label">Recent Conversations</div>
+        <label for="sessions-search" class="sr-only">Search conversations</label>
+        <input
+          type="search"
+          id="sessions-search"
+          class="sidebar-search"
+          placeholder="Search conversations..."
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+        >
         <div id="sessions-list" class="sessions-list"></div>
       </div>
 
@@ -106,7 +130,7 @@
         </div>
 
         <div class="header-right">
-          <div id="api-key-bar" class="api-key-bar" hidden>
+          <form id="api-key-bar" class="api-key-bar" hidden>
             <label for="api-key-input" class="sr-only">Gateway API Key</label>
             <input
               type="password"
@@ -118,7 +142,7 @@
               autocapitalize="none"
               spellcheck="false"
             >
-          </div>
+          </form>
 
           <button type="button" id="demo-cta-btn" class="header-cta-pill" hidden>
             <span class="dot-amber" aria-hidden="true"></span>
@@ -180,7 +204,22 @@
 
             <div id="chat-status" class="composer-status" role="status" aria-live="polite"></div>
 
+            <div id="edit-banner" class="edit-banner" hidden>
+              <span id="edit-banner-text">Editing message — resend replaces subsequent turns</span>
+              <button type="button" id="edit-cancel-btn" class="btn-ghost btn-compact">Cancel</button>
+            </div>
+
             <form id="chat-form" class="composer-box" novalidate>
+              <input
+                type="file"
+                id="chat-file-input"
+                class="sr-only"
+                multiple
+                accept="image/png,image/jpeg,image/webp,image/gif,.txt,.md,.py,.js,.ts,.tsx,.json,.yaml,.yml,.csv,.sql,.html,.css,.sh"
+              >
+
+              <div id="attachments-tray" class="attachments-tray" hidden></div>
+
               <div class="growable-textarea" data-replicated-value="">
                 <label for="chat-input" class="sr-only">Message</label>
                 <textarea
@@ -194,6 +233,13 @@
 
               <div class="composer-controls">
                 <div class="composer-pills">
+                  <button type="button" id="attach-btn" class="toggle-pill attach-pill" aria-label="Attach image or text file">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                    </svg>
+                    <span>Attach</span>
+                  </button>
+
                   <div class="inline-select-pill">
                     <label for="chat-policy" class="sr-only">Routing Policy</label>
                     <select id="chat-policy" name="chat_policy" class="model-select compact-select">
@@ -458,7 +504,7 @@
           </div>
 
           <div id="providers-status" class="form-status" role="status" aria-live="polite"></div>
-          <div id="providers-status-grid" class="overview-grid"></div>
+          <div id="providers-status-grid" class="providers-grid"></div>
 
           <div class="playground-grid">
             <form id="byok-form" class="surface-card" novalidate>
@@ -703,7 +749,7 @@
                   type="search"
                   id="models-search"
                   name="q"
-                  placeholder="Search models, providers, tiers..."
+                  placeholder="Search models, providers..."
                   autocorrect="off"
                   autocapitalize="none"
                   spellcheck="false"
@@ -727,6 +773,81 @@
       </section>
     </main>
   </div>
+
+  <dialog id="keys-quick-dialog" class="keys-dialog" closedby="any" aria-labelledby="keys-dialog-title">
+    <form id="keys-dialog-form" class="dialog-surface" novalidate>
+      <div class="dialog-header">
+        <div>
+          <h1 id="keys-dialog-title">Connect Provider API Keys</h1>
+          <p class="hint">Keys are stored directly in your browser and forwarded to providers over HTTPS.</p>
+        </div>
+        <button type="button" id="keys-dialog-close-btn" class="icon-btn" aria-label="Close dialog">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="dialog-keys-status" class="form-status" role="status" aria-live="polite"></div>
+
+      <div class="key-group">
+        <div class="field-header">
+          <label for="dlg-key-google">Google Gemini API Key</label>
+          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get key ↗</a>
+        </div>
+        <div class="key-input-row">
+          <input type="password" id="dlg-key-google" placeholder="AIza..." autocomplete="off" autofocus>
+          <button type="button" class="btn-subtle btn-compact dlg-test-key-btn" data-dlg-provider="google">Test</button>
+        </div>
+      </div>
+
+      <div class="key-group">
+        <div class="field-header">
+          <label for="dlg-key-groq">Groq API Key</label>
+          <a href="https://console.groq.com/keys" target="_blank" rel="noopener">Get key ↗</a>
+        </div>
+        <div class="key-input-row">
+          <input type="password" id="dlg-key-groq" placeholder="gsk_..." autocomplete="off">
+          <button type="button" class="btn-subtle btn-compact dlg-test-key-btn" data-dlg-provider="groq">Test</button>
+        </div>
+      </div>
+
+      <div class="key-group">
+        <div class="field-header">
+          <label for="dlg-key-openrouter">OpenRouter API Key</label>
+          <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">Get key ↗</a>
+        </div>
+        <div class="key-input-row">
+          <input type="password" id="dlg-key-openrouter" placeholder="sk-or-..." autocomplete="off">
+          <button type="button" class="btn-subtle btn-compact dlg-test-key-btn" data-dlg-provider="openrouter">Test</button>
+        </div>
+      </div>
+
+      <div class="key-group">
+        <div class="field-header">
+          <label for="dlg-key-hf">Hugging Face Access Token</label>
+          <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener">Get key ↗</a>
+        </div>
+        <div class="key-input-row">
+          <input type="password" id="dlg-key-hf" placeholder="hf_..." autocomplete="off">
+          <button type="button" class="btn-subtle btn-compact dlg-test-key-btn" data-dlg-provider="huggingface">Test</button>
+        </div>
+      </div>
+
+      <label class="checkbox-field" for="dlg-remember-toggle">
+        <input type="checkbox" id="dlg-remember-toggle">
+        <span>Remember keys on this browser (localStorage)</span>
+      </label>
+
+      <div class="dialog-footer">
+        <button type="button" id="dialog-open-full-providers" class="btn-ghost btn-compact">Local &amp; Custom Models →</button>
+        <div class="form-actions">
+          <button type="button" id="dlg-clear-keys-btn" class="btn-ghost btn-compact">Clear</button>
+          <button type="submit" class="btn-accent btn-compact">Save &amp; Apply</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
 
   <script src="app.js" defer></script>
 </body>

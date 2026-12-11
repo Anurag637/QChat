@@ -83,6 +83,7 @@ class SmartRouter:
         routing_policy: str = "balanced",
         max_cost_usd: Optional[float] = None,
         live_providers: Optional[Set[str]] = None,
+        telemetry_hints: Optional[Dict[str, Dict[str, float]]] = None,
     ) -> RoutingPlan:
         """Analyze prompt characteristics and pick an ordered execution plan."""
         intent = self._classify_intent(prompt)
@@ -95,6 +96,7 @@ class SmartRouter:
             raise RuntimeError("ModelRegistry is empty.")
 
         live_set = live_providers or set()
+        hints = telemetry_hints or {}
 
         if preferred_model:
             override = self._registry.get(preferred_model)
@@ -109,13 +111,26 @@ class SmartRouter:
                 complexity=complexity,
                 policy=policy,
                 live_providers=live_set,
+                telemetry_hints=hints,
             )
             override_breakdown = self._score_breakdown(
-                override, intent=intent, complexity=complexity, policy=policy, live_providers=live_set, selected=True
+                override,
+                intent=intent,
+                complexity=complexity,
+                policy=policy,
+                live_providers=live_set,
+                telemetry_hints=hints,
+                selected=True,
             )
             candidate_scores = [override_breakdown] + [
                 self._score_breakdown(
-                    m, intent=intent, complexity=complexity, policy=policy, live_providers=live_set, selected=False
+                    m,
+                    intent=intent,
+                    complexity=complexity,
+                    policy=policy,
+                    live_providers=live_set,
+                    telemetry_hints=hints,
+                    selected=False,
                 )
                 for m, _ in others
             ]
@@ -156,6 +171,7 @@ class SmartRouter:
             complexity=complexity,
             policy=policy,
             live_providers=live_set,
+            telemetry_hints=hints,
         )
         selected = scored[0][0]
         ranked_models = [m for m, _ in scored]
@@ -168,6 +184,7 @@ class SmartRouter:
                 complexity=complexity,
                 policy=policy,
                 live_providers=live_set,
+                telemetry_hints=hints,
                 selected=(m.id == selected.id),
             )
             for m in ranked_models
@@ -225,11 +242,20 @@ class SmartRouter:
         complexity: str,
         policy: RoutingPolicy,
         live_providers: Set[str],
+        telemetry_hints: Optional[Dict[str, Dict[str, float]]] = None,
     ) -> List[Tuple[ModelSpec, float]]:
+        hints = telemetry_hints or {}
         scored = [
             (
                 m,
-                self._score_components(m, intent=intent, complexity=complexity, policy=policy, live_providers=live_providers)[0],
+                self._score_components(
+                    m,
+                    intent=intent,
+                    complexity=complexity,
+                    policy=policy,
+                    live_providers=live_providers,
+                    telemetry_hint=hints.get(m.id),
+                )[0],
             )
             for m in models
         ]
@@ -244,13 +270,16 @@ class SmartRouter:
         policy: RoutingPolicy,
         live_providers: Set[str],
         selected: bool,
+        telemetry_hints: Optional[Dict[str, Dict[str, float]]] = None,
     ) -> CandidateScore:
+        hints = telemetry_hints or {}
         total, cap, spd, cst = self._score_components(
             model,
             intent=intent,
             complexity=complexity,
             policy=policy,
             live_providers=live_providers,
+            telemetry_hint=hints.get(model.id),
         )
         return CandidateScore(
             model_id=model.id,
@@ -271,6 +300,7 @@ class SmartRouter:
         complexity: str,
         policy: RoutingPolicy,
         live_providers: Set[str],
+        telemetry_hint: Optional[Dict[str, float]] = None,
     ) -> Tuple[float, float, float, float]:
         cap = 0.20
         if intent == "code":
@@ -292,11 +322,19 @@ class SmartRouter:
             cap += {"fast": 0.25, "standard": 0.15, "capable": 0.08, "premium": 0.02}.get(model.tier, 0.0)
         cap = min(1.0, round(cap, 4))
 
-        speed = round(1.0 / (1.0 + model.avg_latency_ms / 400.0), 4)
+        effective_latency = model.avg_latency_ms
+        feedback_bonus = 0.0
+        if telemetry_hint:
+            emp_latency = telemetry_hint.get("avg_latency_ms")
+            if emp_latency and emp_latency > 0:
+                effective_latency = (0.5 * model.avg_latency_ms) + (0.5 * emp_latency)
+            feedback_bonus = max(-0.08, min(0.08, float(telemetry_hint.get("feedback_bonus") or 0.0)))
+
+        speed = round(1.0 / (1.0 + effective_latency / 400.0), 4)
         cost = round(1.0 / (1.0 + model.cost_per_1k_tokens * 1500.0), 4)
 
         w_cap, w_spd, w_cst = _POLICY_WEIGHTS[policy]
-        total = (cap * w_cap) + (speed * w_spd) + (cost * w_cst)
+        total = (cap * w_cap) + (speed * w_spd) + (cost * w_cst) + feedback_bonus
 
         if policy == RoutingPolicy.LOCAL_FIRST and model.provider == "local":
             total += 0.50

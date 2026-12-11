@@ -6,7 +6,7 @@ from backend.app.api.deps import extract_provider_keys, get_circuits, get_provid
 from backend.app.core.security import require_api_key
 from backend.app.db.session import get_db
 from backend.app.resilience.rate_limiter import enforce_rate_limit
-from backend.app.schemas.chat import ChatCompletionRequest, ChatCompletionResponse
+from backend.app.schemas.chat import ChatCompletionRequest, ChatCompletionResponse, ChatFeedbackRequest
 from backend.app.services.chat_service import ChatService
 
 router = APIRouter()
@@ -40,3 +40,20 @@ async def chat_completions(
             },
         )
     return await service.complete(payload)
+
+
+@router.post("/feedback")
+async def submit_chat_feedback(
+    payload: ChatFeedbackRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    _: str | None = Depends(require_api_key),
+) -> dict:
+    """Attach positive or negative user feedback to an inference request log."""
+    service = ChatService(
+        db=db,
+        providers=get_providers(request),
+        circuits=get_circuits(request),
+        provider_keys=extract_provider_keys(request),
+    )
+    return await service.record_feedback(payload.request_id, payload.rating)

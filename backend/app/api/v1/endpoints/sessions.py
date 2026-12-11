@@ -10,6 +10,7 @@ from backend.app.schemas.chat import (
     ChatSessionCreateRequest,
     ChatSessionDetail,
     ChatSessionSummary,
+    ChatSessionUpdateRequest,
 )
 from backend.app.services.chat_service import ChatService
 
@@ -52,6 +53,17 @@ async def get_session(
     _: str | None = Depends(require_api_key),
 ) -> ChatSessionDetail:
     return await _chat_service(request, db).get_session(session_id)
+
+
+@router.patch("/{session_id}", response_model=ChatSessionDetail)
+async def rename_session(
+    session_id: str,
+    payload: ChatSessionUpdateRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    _: str | None = Depends(require_api_key),
+) -> ChatSessionDetail:
+    return await _chat_service(request, db).rename_session(session_id, payload.title)
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)

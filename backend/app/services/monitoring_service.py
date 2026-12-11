@@ -2,7 +2,7 @@ import csv
 import io
 import json
 import math
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -52,6 +52,8 @@ class MonitoringService:
             func.coalesce(func.avg(InferenceLog.latency_ms), 0.0).label("avg_latency"),
             func.coalesce(func.avg(InferenceLog.tokens_per_second), 0.0).label("avg_tps"),
             func.coalesce(func.sum(InferenceLog.cost_estimate), 0.0).label("total_cost"),
+            func.coalesce(func.sum(case((InferenceLog.feedback == "up", 1), else_=0)), 0).label("fb_up"),
+            func.coalesce(func.sum(case((InferenceLog.feedback == "down", 1), else_=0)), 0).label("fb_down"),
         )
         summary_row = (await self.db.execute(summary_stmt)).one()
 
@@ -71,6 +73,8 @@ class MonitoringService:
                 total_cost=0.0,
                 daily_spend_usd=daily_spend,
                 daily_budget_usd=settings.MAX_DAILY_BUDGET_USD,
+                feedback_count=0,
+                feedback_positive_rate=None,
                 circuit_states=circuit_states,
                 per_model_stats={},
                 recent_requests=[],
@@ -81,6 +85,10 @@ class MonitoringService:
         cache_hits = int(summary_row.cache_hits or 0)
         semantic_hits = int(summary_row.semantic_hits or 0)
         fallbacks = int(summary_row.fallbacks or 0)
+        fb_up = int(summary_row.fb_up or 0)
+        fb_down = int(summary_row.fb_down or 0)
+        fb_total = fb_up + fb_down
+        fb_rate = round(fb_up / fb_total, 4) if fb_total > 0 else None
 
         latencies_stmt = select(InferenceLog.latency_ms).order_by(InferenceLog.id.desc()).limit(500)
         latencies = sorted(float(v or 0.0) for v in (await self.db.execute(latencies_stmt)).scalars().all())
@@ -129,6 +137,7 @@ class MonitoringService:
                 guardrail_flags=row.guardrail_flags or "",
                 fallback_triggered=bool(row.fallback_triggered),
                 status=row.status,
+                feedback=row.feedback,
             )
             for row in recent_rows
         ]
@@ -147,10 +156,38 @@ class MonitoringService:
             total_cost=round(float(summary_row.total_cost or 0.0), 6),
             daily_spend_usd=daily_spend,
             daily_budget_usd=settings.MAX_DAILY_BUDGET_USD,
+            feedback_count=fb_total,
+            feedback_positive_rate=fb_rate,
             circuit_states=circuit_states,
             per_model_stats=per_model_stats,
             recent_requests=recent_requests,
         )
+
+    @staticmethod
+    async def get_telemetry_hints(db: AsyncSession) -> Dict[str, Dict[str, float]]:
+        """Aggregate empirical avg latency and net user feedback score per model for SmartRouter."""
+        stmt = (
+            select(
+                InferenceLog.selected_model.label("model"),
+                func.avg(InferenceLog.latency_ms).label("avg_latency"),
+                func.coalesce(func.sum(case((InferenceLog.feedback == "up", 1), else_=0)), 0).label("up_cnt"),
+                func.coalesce(func.sum(case((InferenceLog.feedback == "down", 1), else_=0)), 0).label("down_cnt"),
+            )
+            .where(InferenceLog.status == "success")
+            .group_by(InferenceLog.selected_model)
+        )
+        rows = (await db.execute(stmt)).all()
+        hints: Dict[str, Dict[str, float]] = {}
+        for row in rows:
+            up_cnt = int(row.up_cnt or 0)
+            down_cnt = int(row.down_cnt or 0)
+            fb_total = up_cnt + down_cnt
+            fb_bonus = ((up_cnt - down_cnt) / fb_total) * 0.08 if fb_total > 0 else 0.0
+            hints[row.model] = {
+                "avg_latency_ms": float(row.avg_latency or 0.0),
+                "feedback_bonus": round(fb_bonus, 4),
+            }
+        return hints
 
     async def prometheus_metrics(self) -> str:
         """Render metrics in standard Prometheus text exposition format."""

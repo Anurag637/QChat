@@ -14,11 +14,11 @@ async def require_api_key(
     authorization: Optional[str] = Header(default=None),
 ) -> Optional[str]:
     """
-    Enforce authentication when Settings.API_KEY is configured.
+    Enforce authentication when Settings.API_KEY or API_KEYS is configured.
     Accepts either `X-API-Key: <key>` or OpenAI-style `Authorization: Bearer <key>`.
     """
-    expected = (get_settings().API_KEY or "").strip()
-    if not expected:
+    allowed = get_settings().resolved_api_keys
+    if not allowed:
         return None
 
     token = (api_key or "").strip()
@@ -33,7 +33,11 @@ async def require_api_key(
             detail="Missing X-API-Key or Bearer token.",
         )
 
-    if not secrets.compare_digest(token, expected):
+    matched = False
+    for candidate in allowed:
+        if secrets.compare_digest(token, candidate):
+            matched = True
+    if not matched:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid API key.",

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import AsyncGenerator, Optional
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
+from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -118,6 +119,15 @@ async def _seed_initial_data() -> None:
         await CustomModelService.load_from_db(db)
 
 
+def _run_schema_migrations(sync_conn) -> None:
+    """Apply safe additive column migrations to existing databases."""
+    inspector = inspect(sync_conn)
+    if inspector.has_table("inference_logs"):
+        cols = {c["name"] for c in inspector.get_columns("inference_logs")}
+        if "feedback" not in cols:
+            sync_conn.execute(text("ALTER TABLE inference_logs ADD COLUMN feedback VARCHAR(16)"))
+
+
 async def ensure_schema_ready(database_url: Optional[str] = None) -> None:
     """Idempotently ensure DB tables exist, loop bindings are fresh, and defaults are seeded."""
     global _schema_ready_url
@@ -147,6 +157,7 @@ async def ensure_schema_ready(database_url: Optional[str] = None) -> None:
         assert _engine is not None
         async with _engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(_run_schema_migrations)
         await _seed_initial_data()
         _schema_ready_url = _configured_url
 

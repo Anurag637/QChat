@@ -32,6 +32,7 @@ class RecentRequestLog(BaseModel):
     guardrail_flags: str = ""
     fallback_triggered: bool
     status: str
+    feedback: Optional[str] = None
 
 
 class MetricsResponse(BaseModel):
@@ -48,6 +49,8 @@ class MetricsResponse(BaseModel):
     total_cost: float
     daily_spend_usd: float = 0.0
     daily_budget_usd: Optional[float] = None
+    feedback_count: int = 0
+    feedback_positive_rate: Optional[float] = None
     circuit_states: Dict[str, CircuitStatusSchema]
     per_model_stats: Dict[str, PerModelMetrics]
     recent_requests: List[RecentRequestLog]

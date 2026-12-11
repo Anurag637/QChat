@@ -482,3 +482,185 @@ def test_api_key_auth_when_configured(make_client):
     assert client.get("/api/v1/models", headers={"X-API-Key": "wrong"}).status_code == 403
     assert client.get("/api/v1/models", headers={"X-API-Key": "super-secret-key"}).status_code == 200
     assert client.get("/metrics", headers={"Authorization": "Bearer super-secret-key"}).status_code == 200
+
+
+def test_multi_user_api_keys_and_per_key_rate_limit(make_client):
+    client = make_client(
+        API_KEYS="alice-key, bob-key",
+        RATE_LIMIT_ENABLED="true",
+        RATE_LIMIT_REQUESTS="1",
+        RATE_LIMIT_WINDOW_SECONDS="60",
+    )
+    assert client.get("/health").json()["auth_required"] is True
+    assert client.get("/api/v1/models", headers={"X-API-Key": "alice-key"}).status_code == 200
+    assert client.get("/api/v1/models", headers={"X-API-Key": "bob-key"}).status_code == 200
+    assert client.get("/api/v1/models", headers={"X-API-Key": "charlie-key"}).status_code == 403
+
+    r_a1 = client.post("/api/v1/routing/analyze", headers={"X-API-Key": "alice-key"}, json={"prompt": "Alice 1"})
+    r_a2 = client.post("/api/v1/routing/analyze", headers={"X-API-Key": "alice-key"}, json={"prompt": "Alice 2"})
+    r_b1 = client.post("/api/v1/routing/analyze", headers={"X-API-Key": "bob-key"}, json={"prompt": "Bob 1"})
+    assert r_a1.status_code == 200
+    assert r_a2.status_code == 429
+    assert r_b1.status_code == 200
+
+
+def test_session_rename_edit_replace_history_feedback_and_metrics(make_client):
+    client = make_client()
+    sess = client.post("/api/v1/sessions", json={"title": "Initial Title"}).json()
+    sid = sess["id"]
+
+    t1 = client.post(
+        "/api/v1/chat/completions",
+        json={"session_id": sid, "messages": [{"role": "user", "content": "First message"}], "stream": False},
+    )
+    assert t1.status_code == 200
+
+    t2 = client.post(
+        "/api/v1/chat/completions",
+        json={
+            "session_id": sid,
+            "messages": [
+                {"role": "user", "content": "First message"},
+                {"role": "assistant", "content": t1.json()["message"]["content"]},
+                {"role": "user", "content": "Second message"},
+            ],
+            "stream": False,
+        },
+    )
+    assert t2.status_code == 200
+
+    renamed = client.patch(f"/api/v1/sessions/{sid}", json={"title": "Renamed Workspace Thread"})
+    assert renamed.status_code == 200
+    assert renamed.json()["title"] == "Renamed Workspace Thread"
+    assert client.patch("/api/v1/sessions/does-not-exist", json={"title": "X"}).status_code == 404
+    assert client.patch(f"/api/v1/sessions/{sid}", json={"title": "   "}).status_code == 422
+
+    # Edit first message with replace_history=True
+    edited = client.post(
+        "/api/v1/chat/completions",
+        json={
+            "session_id": sid,
+            "replace_history": True,
+            "messages": [{"role": "user", "content": "Edited first prompt"}],
+            "stream": False,
+        },
+    )
+    assert edited.status_code == 200
+    edit_req_id = edited.json()["request_id"]
+
+    detail = client.get(f"/api/v1/sessions/{sid}").json()
+    assert len(detail["messages"]) == 2
+    assert detail["messages"][0]["content"] == "Edited first prompt"
+
+    # Record thumbs-up feedback and inspect telemetry metrics
+    fb = client.post("/api/v1/chat/feedback", json={"request_id": edit_req_id, "rating": "up"})
+    assert fb.status_code == 200
+    assert fb.json() == {"request_id": edit_req_id, "feedback": "up"}
+    assert client.post("/api/v1/chat/feedback", json={"request_id": "missing-req-id", "rating": "up"}).status_code == 404
+
+    metrics = client.get("/api/v1/monitoring/metrics").json()
+    assert metrics["feedback_count"] == 1
+    assert metrics["feedback_positive_rate"] == 1.0
+    assert metrics["recent_requests"][0]["feedback"] == "up"
+
+
+def test_multimodal_attachment_validation_and_guardrail_redaction(make_client):
+    client = make_client(GUARDRAILS_MODE="redact")
+
+    bad = client.post(
+        "/api/v1/chat/completions",
+        json={
+            "stream": False,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Check this SVG",
+                    "attachments": [
+                        {
+                            "name": "bad.svg",
+                            "mime_type": "image/svg+xml",
+                            "data_url": "data:image/svg+xml;base64,PHN2Zz4=",
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    assert bad.status_code == 422
+
+    ok = client.post(
+        "/api/v1/chat/completions",
+        json={
+            "stream": False,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Review file and image",
+                    "attachments": [
+                        {
+                            "name": "config.txt",
+                            "mime_type": "text/plain",
+                            "text_content": "owner email is alice@example.com",
+                        },
+                        {
+                            "name": "diagram.png",
+                            "mime_type": "image/png",
+                            "data_url": "data:image/png;base64,iVBORw0KGgo=",
+                        },
+                    ],
+                }
+            ],
+        },
+    )
+    assert ok.status_code == 200
+    sess = client.get("/api/v1/sessions")
+    assert sess.status_code == 200
+
+
+def test_custom_model_db_sync_and_sqlite_column_migration(make_client, tmp_path):
+    import sqlite3
+
+    from sqlalchemy import create_engine
+
+    from backend.app.db.session import _run_schema_migrations
+
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.execute("CREATE TABLE inference_logs (id INTEGER PRIMARY KEY, request_id VARCHAR(64))")
+    conn.commit()
+    conn.close()
+
+    sync_engine = create_engine(f"sqlite:///{legacy_db.as_posix()}")
+    with sync_engine.begin() as sconn:
+        _run_schema_migrations(sconn)
+    sync_engine.dispose()
+
+    verify_conn = sqlite3.connect(legacy_db)
+    cols = {row[1] for row in verify_conn.execute("PRAGMA table_info(inference_logs)").fetchall()}
+    verify_conn.close()
+    assert "feedback" in cols
+
+    client = make_client()
+    created = client.post(
+        "/api/v1/models/custom",
+        json={
+            "provider": "groq",
+            "model_id": "custom-llama-sync-test",
+            "display_name": "Synced Llama",
+            "tier": "fast",
+            "cost_per_1k_tokens": 0.0001,
+        },
+    )
+    assert created.status_code == 201
+    custom_id = created.json()["id"]
+
+    # Simulate another worker container whose in-memory custom cache was cleared
+    model_registry.unregister(custom_id)
+    assert model_registry.get(custom_id) is None
+
+    listed = client.get("/api/v1/models")
+    assert listed.status_code == 200
+    assert any(m["id"] == custom_id for m in listed.json())
+
+    deleted = client.delete(f"/api/v1/models/custom/{custom_id}")
+    assert deleted.status_code == 204
