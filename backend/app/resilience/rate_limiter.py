@@ -3,6 +3,7 @@ import hashlib
 import math
 import time
 import uuid
+import weakref
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Deque, Dict
@@ -31,7 +32,15 @@ class SlidingWindowRateLimiter:
         self.max_requests = max(1, max_requests)
         self.window_seconds = max(1, window_seconds)
         self._buckets: Dict[str, Deque[float]] = defaultdict(deque)
-        self._lock = asyncio.Lock()
+        self._loop_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._loop_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._loop_locks[loop] = lock
+        return lock
 
     async def check(self, identifier: str) -> RateLimitResult:
         cache = await get_cache()
@@ -43,7 +52,7 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - self.window_seconds
 
-        async with self._lock:
+        async with self._get_lock():
             bucket = self._buckets[identifier]
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()

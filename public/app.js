@@ -1496,7 +1496,10 @@ async function loadProvidersStatus() {
   clearElement(grid);
   try {
     const res = await fetch(`${API_BASE}/models/providers`, { headers: buildHeaders(false) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.detail || `HTTP ${res.status}`);
+    }
     const items = await res.json();
 
     for (const p of items) {
@@ -1730,7 +1733,10 @@ async function loadMetrics() {
 
   try {
     const res = await fetch(`${API_BASE}/monitoring/metrics`, { headers: buildHeaders(false) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.detail || `HTTP ${res.status}`);
+    }
     const data = await res.json();
     setStatus("metrics-status", "");
 

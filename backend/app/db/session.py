@@ -1,7 +1,12 @@
 import asyncio
+import os
+import weakref
+from pathlib import Path
 from typing import AsyncGenerator, Optional
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from backend.app.core.config import get_settings
 from backend.app.db.models import Base
@@ -10,18 +15,88 @@ _engine: Optional[AsyncEngine] = None
 _session_factory: Optional[async_sessionmaker[AsyncSession]] = None
 _configured_url: Optional[str] = None
 _schema_ready_url: Optional[str] = None
-_init_lock = asyncio.Lock()
+_engine_loop_ref: Optional[weakref.ref[asyncio.AbstractEventLoop]] = None
+_loop_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_loop_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _loop_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _loop_locks[loop] = lock
+    return lock
+
+
+def _prepare_engine_args(url: str) -> tuple[str, dict]:
+    """Build SQLAlchemy async engine URL & kwargs safe for SQLite and serverless Postgres."""
+    kwargs: dict = {}
+    is_serverless = bool(os.environ.get("VERCEL"))
+
+    if url.startswith("sqlite"):
+        kwargs["connect_args"] = {"check_same_thread": False, "timeout": 15}
+        if is_serverless:
+            # NullPool ensures connections are never pooled across ephemeral serverless event loops
+            kwargs["poolclass"] = NullPool
+        sqlite_path = _extract_sqlite_file_path(url)
+        if sqlite_path is not None:
+            sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+    elif url.startswith("postgresql+asyncpg://"):
+        if is_serverless:
+            kwargs["poolclass"] = NullPool
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+        ssl_mode = (query.pop("sslmode", [""])[0] or "").lower()
+        if ssl_mode in ("require", "verify-ca", "verify-full"):
+            kwargs["connect_args"] = {"ssl": "require"}
+        clean_query = urlencode(query, doseq=True)
+        url = urlunparse(parsed._replace(query=clean_query))
+
+    return url, kwargs
+
+
+def _extract_sqlite_file_path(url: str) -> Optional[Path]:
+    if not url.startswith("sqlite"):
+        return None
+    if url in ("sqlite+aiosqlite://", "sqlite+aiosqlite:///:memory:", "sqlite:///:memory:"):
+        return None
+    parsed = urlparse(url)
+    path_str = parsed.path or ""
+    if not path_str:
+        return None
+    # SQLAlchemy sqlite:///relative vs sqlite:////absolute
+    if path_str.startswith("/") and len(path_str) > 2 and path_str[2] == ":":
+        path_str = path_str.lstrip("/")
+    elif url.startswith("sqlite+aiosqlite:///") and not url.startswith("sqlite+aiosqlite:////"):
+        path_str = path_str.lstrip("/")
+    return Path(path_str)
+
+
+def _current_loop_matches_engine() -> bool:
+    if _engine_loop_ref is None:
+        return True
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        return True
+    recorded = _engine_loop_ref()
+    return recorded is running and not running.is_closed()
 
 
 def configure_database(database_url: Optional[str] = None) -> AsyncEngine:
     """Create or reconfigure the async SQLAlchemy engine and session maker."""
-    global _engine, _session_factory, _configured_url, _schema_ready_url
+    global _engine, _session_factory, _configured_url, _schema_ready_url, _engine_loop_ref
     settings = get_settings()
-    url = database_url or settings.resolved_database_url
-    _engine = create_async_engine(url, echo=settings.DEBUG, future=True)
+    raw_url = database_url or settings.resolved_database_url
+    final_url, extra_kwargs = _prepare_engine_args(raw_url)
+    _engine = create_async_engine(final_url, echo=settings.DEBUG, future=True, **extra_kwargs)
     _session_factory = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit=False)
-    _configured_url = url
+    _configured_url = raw_url
     _schema_ready_url = None
+    try:
+        _engine_loop_ref = weakref.ref(asyncio.get_running_loop())
+    except RuntimeError:
+        _engine_loop_ref = None
     return _engine
 
 
@@ -44,19 +119,32 @@ async def _seed_initial_data() -> None:
 
 
 async def ensure_schema_ready(database_url: Optional[str] = None) -> None:
-    """Idempotently ensure DB tables exist and defaults are seeded (handles skipped ASGI lifespan on serverless)."""
+    """Idempotently ensure DB tables exist, loop bindings are fresh, and defaults are seeded."""
     global _schema_ready_url
-    target_url = database_url or _configured_url or get_settings().resolved_database_url
-    if _engine is None or database_url:
-        configure_database(database_url)
-    assert _engine is not None
+    target_url = database_url or get_settings().resolved_database_url
 
-    if _schema_ready_url == _configured_url and _configured_url == target_url:
+    need_reconfigure = (
+        _engine is None
+        or (database_url is not None and database_url != _configured_url)
+        or _configured_url != target_url
+        or not _current_loop_matches_engine()
+    )
+    if need_reconfigure:
+        configure_database(target_url)
+
+    sqlite_file = _extract_sqlite_file_path(target_url)
+    file_missing = sqlite_file is not None and not sqlite_file.exists()
+
+    if _schema_ready_url == _configured_url and _configured_url == target_url and not file_missing:
         return
 
-    async with _init_lock:
-        if _schema_ready_url == _configured_url and _configured_url is not None:
+    lock = _get_loop_lock()
+    async with lock:
+        sqlite_file = _extract_sqlite_file_path(target_url)
+        file_missing = sqlite_file is not None and not sqlite_file.exists()
+        if _schema_ready_url == _configured_url and _configured_url == target_url and not file_missing:
             return
+        assert _engine is not None
         async with _engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         await _seed_initial_data()
@@ -70,25 +158,26 @@ async def init_db(database_url: Optional[str] = None) -> None:
 
 async def close_db() -> None:
     """Dispose the database engine."""
-    global _engine, _session_factory, _configured_url, _schema_ready_url
+    global _engine, _session_factory, _configured_url, _schema_ready_url, _engine_loop_ref
     if _engine is not None:
         await _engine.dispose()
         _engine = None
         _session_factory = None
         _configured_url = None
         _schema_ready_url = None
+        _engine_loop_ref = None
 
 
 def get_session_factory() -> async_sessionmaker[AsyncSession]:
     """Return active async session maker, initializing lazily if needed."""
-    if _session_factory is None:
+    if _session_factory is None or not _current_loop_matches_engine():
         configure_database()
     assert _session_factory is not None
     return _session_factory
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
-    """Yield an async database session after guaranteeing schema initialization."""
+    """Yield an async database session after guaranteeing schema and loop compatibility."""
     await ensure_schema_ready()
     factory = get_session_factory()
     async with factory() as session:

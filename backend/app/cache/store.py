@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from typing import Dict, Optional, Tuple
@@ -43,36 +44,56 @@ class InMemoryTTLStore:
 
 
 _cache_store: Optional[object] = None
+_cache_loop = None
 
 
 async def init_cache():
     """Initialize Redis cache when REDIS_URL is configured and reachable; otherwise use InMemoryTTLStore."""
-    global _cache_store
+    global _cache_store, _cache_loop
     redis_url = (get_settings().REDIS_URL or "").strip()
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+
     if redis_url:
         try:
             client = redis.from_url(redis_url, decode_responses=True)
             await client.ping()
             _cache_store = client
+            _cache_loop = running
             logger.info("Connected to Redis cache.")
             return _cache_store
         except Exception as exc:
             logger.warning("Redis unavailable (%s); falling back to InMemoryTTLStore.", exc)
 
-    _cache_store = InMemoryTTLStore()
+    if not isinstance(_cache_store, InMemoryTTLStore):
+        _cache_store = InMemoryTTLStore()
+    _cache_loop = running
     return _cache_store
 
 
 async def close_cache() -> None:
     """Close active cache backend."""
-    global _cache_store
+    global _cache_store, _cache_loop
     if _cache_store is not None and hasattr(_cache_store, "aclose"):
-        await _cache_store.aclose()
+        try:
+            await _cache_store.aclose()
+        except Exception:
+            pass
     _cache_store = None
+    _cache_loop = None
 
 
 async def get_cache():
-    """Return active cache store, initializing lazily if needed."""
+    """Return active cache store, reinitializing safely if Redis crossed event loops."""
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+
     if _cache_store is None:
+        return await init_cache()
+    if not isinstance(_cache_store, InMemoryTTLStore) and _cache_loop is not running:
         return await init_cache()
     return _cache_store

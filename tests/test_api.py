@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -413,6 +414,52 @@ def test_serverless_cold_session_recovery_and_health_flags(make_client):
     detail = client.get("/api/v1/sessions/cross-instance-1234")
     assert detail.status_code == 200
     assert len(detail.json()["messages"]) == 2
+
+
+def test_serverless_multi_loop_and_postgres_url_normalization(tmp_path, monkeypatch):
+    from backend.app.core.config import get_settings
+    from backend.app.db.session import _prepare_engine_args, close_db
+    from backend.app.main import create_app
+
+    # Postgres URL normalization for Neon / Supabase / Vercel Postgres
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@db.example.com:5432/qchat?sslmode=require")
+    get_settings.cache_clear()
+    norm_url = get_settings().resolved_database_url
+    assert norm_url.startswith("postgresql+asyncpg://")
+    final_url, kwargs = _prepare_engine_args(norm_url)
+    assert "sslmode=" not in final_url
+    assert kwargs.get("connect_args", {}).get("ssl") == "require"
+
+    # Simulated Vercel serverless execution across multiple separate event loops without calling lifespan
+    db_file = tmp_path / "serverless_multi.db"
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    get_settings.cache_clear()
+    app = create_app()
+
+    async def burst_initial():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            return await asyncio.gather(
+                c.get("/api/v1/templates"),
+                c.get("/api/v1/sessions"),
+                c.get("/api/v1/monitoring/metrics"),
+            )
+
+    r1, r2, r3 = asyncio.run(burst_initial())
+    assert (r1.status_code, r2.status_code, r3.status_code) == (200, 200, 200)
+
+    async def second_loop_analyze_and_metrics():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            a = await c.post("/api/v1/routing/analyze", json={"prompt": "Multi-loop test"})
+            m = await c.get("/api/v1/monitoring/metrics")
+            return a.status_code, m.status_code, m.json()["total_requests"]
+
+    sc_a, sc_m, total = asyncio.run(second_loop_analyze_and_metrics())
+    assert (sc_a, sc_m, total) == (200, 200, 1)
+
+    asyncio.run(close_db())
+    get_settings.cache_clear()
 
 
 def test_rate_limit_enforced_with_429(make_client):

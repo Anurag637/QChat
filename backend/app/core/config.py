@@ -84,8 +84,18 @@ class Settings(BaseSettings):
 
     @property
     def resolved_database_url(self) -> str:
-        if self.DATABASE_URL:
-            return self.DATABASE_URL
+        raw = (
+            self.DATABASE_URL
+            or os.environ.get("POSTGRES_URL")
+            or os.environ.get("POSTGRES_PRISMA_URL")
+            or ""
+        ).strip()
+        if raw:
+            if raw.startswith("postgres://"):
+                raw = "postgresql+asyncpg://" + raw[len("postgres://"):]
+            elif raw.startswith("postgresql://") and "+asyncpg" not in raw:
+                raw = "postgresql+asyncpg://" + raw[len("postgresql://"):]
+            return raw
         if os.environ.get("VERCEL"):
             return "sqlite+aiosqlite:////tmp/qchat.db"
         return "sqlite+aiosqlite:///./qchat.db"

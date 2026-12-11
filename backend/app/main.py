@@ -116,7 +116,7 @@ def create_app() -> FastAPI:
         logger.exception("Unhandled error on %s", request.url.path)
         return JSONResponse(
             status_code=500,
-            content={"detail": "Internal server error."},
+            content={"detail": f"Internal server error ({type(exc).__name__})."},
         )
 
     if settings.CORS_ORIGINS:

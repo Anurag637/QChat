@@ -5,6 +5,7 @@ from typing import List
 
 from fastapi import HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.db.models import PromptTemplate
@@ -88,7 +89,10 @@ class TemplateService:
                 )
                 added = True
         if added:
-            await db.commit()
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
 
     async def list_templates(self) -> List[PromptTemplateResponse]:
         rows = (
