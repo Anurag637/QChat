@@ -50,6 +50,9 @@ class AgentRunRequest(BaseModel):
     stream: bool = True
     csv_attachment_name: Optional[str] = None
     csv_attachment_text: Optional[str] = Field(default=None, max_length=120000)
+    system_prompt: Optional[str] = Field(default=None, max_length=8000)
+    replace_history: bool = False
+    prior_messages: Optional[List[Dict[str, Any]]] = None
 
 
 class AgentApprovalRequest(BaseModel):
@@ -87,6 +90,7 @@ class AgentRunResponse(BaseModel):
     total_cost: float = 0.0
     total_latency_ms: float = 0.0
     is_mock: bool = False
+    chart_payload: Optional[Dict[str, Any]] = None
     steps: List[AgentStepResponse] = Field(default_factory=list)
     created_at: str
     completed_at: Optional[str] = None

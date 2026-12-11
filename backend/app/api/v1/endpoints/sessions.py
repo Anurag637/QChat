@@ -12,6 +12,7 @@ from backend.app.api.deps import (
 from backend.app.core.security import require_api_key
 from backend.app.db.models import User
 from backend.app.db.session import get_db
+from backend.app.resilience.rate_limiter import enforce_rate_limit
 from backend.app.schemas.chat import (
     ChatSessionCreateRequest,
     ChatSessionDetail,
@@ -22,7 +23,7 @@ from backend.app.schemas.chat import (
 )
 from backend.app.services.chat_service import ChatService
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(enforce_rate_limit)])
 
 
 async def _chat_service(request: Request, db: AsyncSession, user: Optional[User]) -> ChatService:

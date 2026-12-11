@@ -852,7 +852,7 @@
                 </div>
                 <div class="field">
                   <label for="agent-mode-select">Workflow Mode</label>
-                  <select id="agent-mode-select">
+                  <select id="agent-mode-select" class="model-select">
                     <option value="react">ReAct Tool Loop</option>
                     <option value="research">Deep Research</option>
                     <option value="debate">Multi-Model Debate</option>
@@ -874,13 +874,13 @@
               <div class="form-grid-2">
                 <div class="field">
                   <label for="agent-planner-model">Planner Model (Fast/Cheap)</label>
-                  <select id="agent-planner-model">
+                  <select id="agent-planner-model" class="model-select">
                     <option value="">Auto-Route (Smart Router)</option>
                   </select>
                 </div>
                 <div class="field">
                   <label for="agent-synth-model">Synthesizer Model (Capable)</label>
-                  <select id="agent-synth-model">
+                  <select id="agent-synth-model" class="model-select">
                     <option value="">Auto-Route (Smart Router)</option>
                   </select>
                 </div>
@@ -1118,14 +1118,14 @@
           <div class="form-grid-2">
             <div class="field">
               <label for="profile-preferred-model">Default Model</label>
-              <select id="profile-preferred-model" name="preferred_model">
+              <select id="profile-preferred-model" name="preferred_model" class="model-select">
                 <option value="">Auto-Route (Smart Router)</option>
               </select>
             </div>
 
             <div class="field">
               <label for="profile-routing-policy">Default Policy</label>
-              <select id="profile-routing-policy" name="routing_policy">
+              <select id="profile-routing-policy" name="routing_policy" class="model-select">
                 <option value="balanced">Balanced</option>
                 <option value="cost_saver">Cost Saver</option>
                 <option value="speed_first">Speed First</option>

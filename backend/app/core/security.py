@@ -93,12 +93,27 @@ def _verify_signed_payload(token: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def create_session_token(user_id: str, email: str, ttl_seconds: Optional[int] = None) -> str:
+def create_session_token(
+    user_id: str,
+    email: str,
+    ttl_seconds: Optional[int] = None,
+    token_version: int = 0,
+) -> str:
     """Create a signed HS256 session JWT for an authenticated user."""
     settings = get_settings()
     ttl = ttl_seconds if ttl_seconds is not None else settings.SESSION_TTL_SECONDS
     now = int(time.time())
-    return _sign_payload({"sub": user_id, "email": email, "typ": "session", "iat": now, "exp": now + ttl})
+    return _sign_payload(
+        {
+            "sub": user_id,
+            "email": email,
+            "typ": "session",
+            "jti": secrets.token_urlsafe(12),
+            "tv": int(token_version),
+            "iat": now,
+            "exp": now + ttl,
+        }
+    )
 
 
 def decode_session_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -151,7 +166,7 @@ def decrypt_secret(ciphertext: str) -> Optional[str]:
 def mask_secret(raw: str) -> str:
     """Return a non-recoverable masked hint like 'AIza••••8f2a' for UI display."""
     clean = (raw or "").strip()
-    if len(clean) <= 6:
+    if len(clean) <= 10:
         return "••••"
     return f"{clean[:4]}••••{clean[-4:]}"
 

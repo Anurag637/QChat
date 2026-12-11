@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, FrozenSet, List, Optional
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,15 @@ class ModelSpec:
     is_local_discovered: bool = False
     base_url: Optional[str] = None
     owner_user_id: Optional[str] = None
+    allowed_user_ids: Optional[FrozenSet[str]] = None
+
+    def is_visible_to(self, user_id: Optional[str]) -> bool:
+        """Check whether a model spec is visible/usable for the requesting user (or Guest when None)."""
+        if self.is_custom and self.owner_user_id is not None and self.owner_user_id != user_id:
+            return False
+        if self.allowed_user_ids is not None and (user_id is None or user_id not in self.allowed_user_ids):
+            return False
+        return True
 
 
 _DEFAULT_MODELS: List[ModelSpec] = [

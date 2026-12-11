@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Tuple
 import httpx
 from fastapi import HTTPException, status
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import get_settings
@@ -91,9 +92,16 @@ class AuthService:
             last_login_at=now,
         )
         self.db.add(user)
-        await self.db.commit()
+        try:
+            await self.db.commit()
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists.",
+            ) from exc
         await self.db.refresh(user)
-        token = create_session_token(user.id, user.email)
+        token = create_session_token(user.id, user.email, token_version=int(user.token_version or 0))
         return user, token
 
     async def authenticate_email_user(self, payload: AuthLoginRequest) -> Tuple[User, str]:
@@ -105,7 +113,7 @@ class AuthService:
         user.last_login_at = datetime.now(timezone.utc)
         await self.db.commit()
         await self.db.refresh(user)
-        return user, create_session_token(user.id, user.email)
+        return user, create_session_token(user.id, user.email, token_version=int(user.token_version or 0))
 
     async def upsert_google_oauth_user(
         self,
@@ -182,10 +190,11 @@ class AuthService:
             )
             self.db.add(user)
         else:
-            # Invalidate unverified local password when verified Google ownership takes over
-            # an unlinked email-only account (prevents pre-OAuth account hijacking).
+            # Invalidate unverified local password and revoke prior sessions when verified Google ownership
+            # takes over an unlinked email-only account (prevents pre-OAuth account hijacking).
             if matched_by_email_only and user.google_sub is None and user.password_hash is not None:
                 user.password_hash = None
+                user.token_version = int(user.token_version or 0) + 1
             user.google_sub = user.google_sub or google_sub
             if avatar_url:
                 user.avatar_url = avatar_url
@@ -193,16 +202,28 @@ class AuthService:
 
         await self.db.commit()
         await self.db.refresh(user)
-        return user, create_session_token(user.id, user.email)
+        return user, create_session_token(user.id, user.email, token_version=int(user.token_version or 0))
 
     async def update_profile(self, user: User, payload: UserProfileUpdateRequest) -> User:
         name = payload.name.strip()
         if not name:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Display name cannot be empty.")
+        pref_model = (payload.preferred_model or "").strip() or None
+        if pref_model:
+            from backend.app.models.registry import model_registry
+            from backend.app.services.model_service import CustomModelService
+
+            await CustomModelService.sync_from_db(self.db, user_id=user.id)
+            spec = model_registry.get(pref_model)
+            if spec is None or not spec.is_visible_to(user.id):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Model '{pref_model}' is not registered.",
+                )
         user.name = name[:120]
         user.about_me = payload.about_me.strip()[:2000]
         user.response_style = payload.response_style.strip()[:2000]
-        user.preferred_model = (payload.preferred_model or "").strip() or None
+        user.preferred_model = pref_model
         user.routing_policy = payload.routing_policy
         user.updated_at = datetime.now(timezone.utc)
         await self.db.commit()

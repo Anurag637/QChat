@@ -3,6 +3,7 @@ from typing import Dict, Optional
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.cache.store import get_cache
 from backend.app.core.config import get_settings
 from backend.app.core.security import decode_session_token, extract_session_token
 from backend.app.db.models import User
@@ -73,7 +74,16 @@ async def get_optional_current_user(
     claims = decode_session_token(token)
     user: Optional[User] = None
     if claims and claims.get("sub"):
-        user = await db.get(User, str(claims["sub"]))
+        jti = claims.get("jti")
+        revoked = False
+        if jti:
+            cache = await get_cache()
+            if await cache.get(f"revoked_jwt:{jti}"):
+                revoked = True
+        if not revoked:
+            candidate = await db.get(User, str(claims["sub"]))
+            if candidate is not None and int(claims.get("tv", 0)) == int(getattr(candidate, "token_version", 0) or 0):
+                user = candidate
     request.state._qchat_user_loaded = True
     request.state._qchat_user = user
     return user

@@ -95,11 +95,7 @@ class SmartRouter:
         policy = self._parse_policy(routing_policy)
 
         raw_models = self._registry.list_models()
-        all_models = [
-            m
-            for m in raw_models
-            if not (m.is_custom and m.owner_user_id is not None and m.owner_user_id != user_id)
-        ]
+        all_models = [m for m in raw_models if m.is_visible_to(user_id)]
         if not all_models:
             raise RuntimeError("ModelRegistry is empty.")
 
@@ -108,9 +104,7 @@ class SmartRouter:
 
         if preferred_model:
             override = self._registry.get(preferred_model)
-            if override is None or (
-                override.is_custom and override.owner_user_id is not None and override.owner_user_id != user_id
-            ):
+            if override is None or not override.is_visible_to(user_id):
                 raise KeyError(f"Model '{preferred_model}' is not registered.")
             if self._is_circuit_open(override.id):
                 raise ConnectionAbortedError(f"Circuit breaker is open for '{override.id}'.")

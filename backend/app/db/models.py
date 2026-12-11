@@ -21,6 +21,7 @@ class User(Base):
     response_style = Column(Text, nullable=False, default="")
     preferred_model = Column(String(128), nullable=True)
     routing_policy = Column(String(32), nullable=False, default="balanced")
+    token_version = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     last_login_at = Column(DateTime(timezone=True), nullable=True)
@@ -95,6 +96,7 @@ class ChatSession(Base):
     system_prompt = Column(Text, nullable=False, default="")
     preferred_model = Column(String(128), nullable=True)
     routing_policy = Column(String(32), nullable=False, default="balanced")
+    token_version = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
@@ -255,6 +257,7 @@ class UserDocument(Base):
     mime_type = Column(String(100), nullable=False, default="text/plain")
     char_count = Column(Integer, nullable=False, default=0)
     chunk_count = Column(Integer, nullable=False, default=0)
+    raw_content = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
     chunks = relationship(

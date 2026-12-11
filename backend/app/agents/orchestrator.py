@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -80,11 +80,15 @@ class AgentOrchestrator:
     # ---------------------------------------------------------
 
     async def run(self, request: AgentRunRequest) -> AgentRunResponse:
+        prep = await self.prepare_run(request)
         final_run_id = ""
         is_mock = False
-        async for ev_name, payload in self._execute_events(request):
+        chart_payload: Optional[Dict[str, Any]] = None
+        async for ev_name, payload in self._execute_events(request, prepared=prep):
             if ev_name == "meta":
                 final_run_id = str(payload.get("run_id") or "")
+            elif ev_name == "chart_data":
+                chart_payload = payload
             elif ev_name == "done":
                 is_mock = bool(payload.get("is_mock"))
             elif ev_name == "error":
@@ -94,16 +98,22 @@ class AgentOrchestrator:
                 )
         resp = await AgentService(self.db, user_id=self.user_id).get_run(final_run_id)
         resp.is_mock = is_mock
+        resp.chart_payload = chart_payload
         return resp
 
-    async def stream_run(self, request: AgentRunRequest) -> AsyncIterator[str]:
-        async for ev_name, payload in self._execute_events(request):
+    async def stream_run(self, request: AgentRunRequest, prepared: Optional[Dict[str, Any]] = None) -> AsyncIterator[str]:
+        prep = prepared if prepared is not None else await self.prepare_run(request)
+        async for ev_name, payload in self._execute_events(request, prepared=prep):
             yield self._sse(ev_name, payload)
 
     async def resume_approval(self, run_id: str, approved: bool) -> AgentRunResponse:
+        prep = await self.prepare_approval(run_id)
         is_mock = False
-        async for ev_name, payload in self._resume_approval_events(run_id, approved):
-            if ev_name == "done":
+        chart_payload: Optional[Dict[str, Any]] = None
+        async for ev_name, payload in self._resume_approval_events(run_id, approved, prepared=prep):
+            if ev_name == "chart_data":
+                chart_payload = payload
+            elif ev_name == "done":
                 is_mock = bool(payload.get("is_mock"))
             elif ev_name == "error":
                 raise HTTPException(
@@ -112,17 +122,21 @@ class AgentOrchestrator:
                 )
         resp = await AgentService(self.db, user_id=self.user_id).get_run(run_id)
         resp.is_mock = is_mock
+        resp.chart_payload = chart_payload
         return resp
 
-    async def stream_approval(self, run_id: str, approved: bool) -> AsyncIterator[str]:
-        async for ev_name, payload in self._resume_approval_events(run_id, approved):
+    async def stream_approval(
+        self,
+        run_id: str,
+        approved: bool,
+        prepared: Optional[Dict[str, Any]] = None,
+    ) -> AsyncIterator[str]:
+        prep = prepared if prepared is not None else await self.prepare_approval(run_id)
+        async for ev_name, payload in self._resume_approval_events(run_id, approved, prepared=prep):
             yield self._sse(ev_name, payload)
 
-    # ---------------------------------------------------------
-    # Core Event Generators
-    # ---------------------------------------------------------
-
-    async def _execute_events(self, request: AgentRunRequest) -> AsyncIterator[Tuple[str, Dict[str, Any]]]:
+    async def prepare_run(self, request: AgentRunRequest) -> Dict[str, Any]:
+        """Run pre-flight validation, guardrails, budget, and routing before SSE streaming starts."""
         cleaned_prompt = request.prompt.strip()
         if not cleaned_prompt:
             raise HTTPException(
@@ -135,6 +149,17 @@ class AgentOrchestrator:
         if guard.blocked:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=guard.block_reason)
         effective_prompt = guard.sanitized_text
+        guard_flags = list(guard.flags)
+
+        sanitized_csv_text = request.csv_attachment_text
+        if sanitized_csv_text:
+            csv_guard = evaluate_guardrails(sanitized_csv_text, mode=guard_mode)
+            if csv_guard.blocked:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=csv_guard.block_reason)
+            sanitized_csv_text = csv_guard.sanitized_text
+            for f in csv_guard.flags:
+                if f not in guard_flags:
+                    guard_flags.append(f)
 
         await enforce_daily_budget(self.db, user_id=self.user_id)
         await CustomModelService.sync_from_db(self.db, user_id=self.user_id)
@@ -191,10 +216,72 @@ class AgentOrchestrator:
         planner_spec = plan.selected_model
         if agent_def and agent_def.planner_model and not request.preferred_model:
             custom_planner = model_registry.get(agent_def.planner_model)
-            if custom_planner and (not custom_planner.is_custom or custom_planner.owner_user_id in (None, self.user_id)):
+            if custom_planner and custom_planner.is_visible_to(self.user_id) and not self.router._is_circuit_open(custom_planner.id):
                 planner_spec = custom_planner
 
         session_obj = await self._ensure_owned_session(request, effective_prompt, policy, preferred)
+        return {
+            "effective_prompt": effective_prompt,
+            "sanitized_csv_text": sanitized_csv_text,
+            "guard_flags": guard_flags,
+            "agent_def": agent_def,
+            "mode": mode,
+            "max_steps": max_steps,
+            "tools": tools,
+            "policy": policy,
+            "plan": plan,
+            "planner_spec": planner_spec,
+            "session_obj": session_obj,
+        }
+
+    async def prepare_approval(self, run_id: str) -> Dict[str, Any]:
+        """Atomically claim an awaiting_approval run before entering SSE or JSON resume."""
+        claim = await self.db.execute(
+            update(AgentRun)
+            .where(
+                AgentRun.id == run_id,
+                AgentRun.user_id == self.user_id,
+                AgentRun.status == "awaiting_approval",
+                AgentRun.pending_tool_json.is_not(None),
+            )
+            .values(status="running")
+        )
+        if not claim.rowcount:
+            existing = await self.db.get(AgentRun, run_id)
+            if existing is None or existing.user_id != self.user_id:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent run not found.")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Agent run is not awaiting approval.")
+        await self.db.commit()
+
+        stmt = select(AgentRun).options(selectinload(AgentRun.steps)).where(AgentRun.id == run_id)
+        run_row = (await self.db.execute(stmt)).scalar_one()
+        pending = json.loads(run_row.pending_tool_json or "{}")
+        run_row.pending_tool_json = None
+        await self.db.commit()
+        await CustomModelService.sync_from_db(self.db, user_id=self.user_id)
+        return {"run_row": run_row, "pending": pending}
+
+    # ---------------------------------------------------------
+    # Core Event Generators
+    # ---------------------------------------------------------
+
+    async def _execute_events(
+        self,
+        request: AgentRunRequest,
+        prepared: Optional[Dict[str, Any]] = None,
+    ) -> AsyncIterator[Tuple[str, Dict[str, Any]]]:
+        prep = prepared if prepared is not None else await self.prepare_run(request)
+        effective_prompt: str = prep["effective_prompt"]
+        sanitized_csv_text: Optional[str] = prep["sanitized_csv_text"]
+        guard_flags: List[str] = prep["guard_flags"]
+        agent_def: Optional[AgentDefinition] = prep["agent_def"]
+        mode: str = prep["mode"]
+        max_steps: int = prep["max_steps"]
+        tools: List[AgentTool] = prep["tools"]
+        plan = prep["plan"]
+        planner_spec = prep["planner_spec"]
+        session_obj: Optional[ChatSession] = prep["session_obj"]
+
         run_id = f"run_{uuid.uuid4().hex[:14]}"
         now = datetime.now(timezone.utc)
         run_row = AgentRun(
@@ -219,7 +306,7 @@ class AgentOrchestrator:
                 "selected_model": planner_spec.id,
                 "max_steps": max_steps,
                 "tools": [t.name for t in tools],
-                "guardrail_flags": guard.flags,
+                "guardrail_flags": guard_flags,
             },
         )
 
@@ -231,11 +318,16 @@ class AgentOrchestrator:
             provider_keys=self.provider_keys,
             http_client=self.http_client,
             inline_csv_name=request.csv_attachment_name,
-            inline_csv_text=request.csv_attachment_text,
+            inline_csv_text=sanitized_csv_text,
             url_resolver=self.url_resolver,
         )
 
-        system_block = await self._build_agent_system_prompt(agent_def, tools, mode)
+        system_block = await self._build_agent_system_prompt(
+            agent_def,
+            tools,
+            mode,
+            user_system_prompt=request.system_prompt,
+        )
         start_wall = time.perf_counter()
 
         try:
@@ -302,6 +394,8 @@ class AgentOrchestrator:
                 temperature=request.temperature,
                 start_wall=start_wall,
                 start_step_idx=1,
+                replace_history=request.replace_history,
+                prior_messages=request.prior_messages,
             ):
                 yield ev
         except HTTPException:
@@ -317,19 +411,11 @@ class AgentOrchestrator:
         self,
         run_id: str,
         approved: bool,
+        prepared: Optional[Dict[str, Any]] = None,
     ) -> AsyncIterator[Tuple[str, Dict[str, Any]]]:
-        stmt = (
-            select(AgentRun)
-            .options(selectinload(AgentRun.steps))
-            .where(AgentRun.id == run_id, AgentRun.user_id == self.user_id)
-        )
-        run_row = (await self.db.execute(stmt)).scalar_one_or_none()
-        if run_row is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent run not found.")
-        if run_row.status != "awaiting_approval" or not run_row.pending_tool_json:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Agent run is not awaiting approval.")
-
-        pending = json.loads(run_row.pending_tool_json)
+        prep = prepared if prepared is not None else await self.prepare_approval(run_id)
+        run_row: AgentRun = prep["run_row"]
+        pending: Dict[str, Any] = prep["pending"]
         messages = json.loads(run_row.messages_json or "[]")
         tool_name = str(pending.get("tool_name") or "")
         tool_call_id = str(pending.get("tool_call_id") or f"call_{uuid.uuid4().hex[:8]}")
@@ -341,7 +427,9 @@ class AgentOrchestrator:
         temperature = float(pending.get("temperature") or 0.4)
         next_idx = int(run_row.total_steps or 0) + 1
 
-        spec = model_registry.get(model_id) or model_registry.list_models()[0]
+        spec = model_registry.get(model_id)
+        if spec is None or not spec.is_visible_to(self.user_id):
+            spec = model_registry.list_models()[0]
         tools = get_tools_for_names(allowed_names)
         tool = TOOL_REGISTRY.get(tool_name)
         ctx = AgentContext(
@@ -354,8 +442,6 @@ class AgentOrchestrator:
             url_resolver=self.url_resolver,
         )
 
-        run_row.status = "running"
-        run_row.pending_tool_json = None
         start_wall = time.perf_counter()
 
         yield (
@@ -369,59 +455,70 @@ class AgentOrchestrator:
             },
         )
 
-        if not approved or tool is None:
-            obs_text = "Action declined by user. Proceed without executing this action."
-            await self._record_step(
-                run_row,
-                step_index=next_idx,
-                step_type="approval",
-                tool_name=tool_name,
-                input_json=json.dumps({"approved": False, "arguments": tool_args}),
-                output_preview=obs_text,
-            )
-            yield ("tool_result", {"step_index": next_idx, "tool": tool_name, "ok": False, "preview": obs_text})
-        else:
-            t0 = time.perf_counter()
-            tool_res = await tool.execute(tool_args, ctx)
-            t_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            obs_text = tool_res.output
-            await self._record_step(
-                run_row,
-                step_index=next_idx,
-                step_type="tool_result",
-                tool_name=tool_name,
-                input_json=json.dumps(tool_args),
-                output_preview=obs_text[:2000],
-                citations=tool_res.citations,
-                latency_ms=t_ms,
-            )
-            yield (
-                "tool_result",
-                {
-                    "step_index": next_idx,
-                    "tool": tool_name,
-                    "ok": tool_res.ok,
-                    "preview": obs_text[:500],
-                    "citations": tool_res.citations,
-                    "latency_ms": t_ms,
-                },
-            )
+        try:
+            if not approved or tool is None:
+                obs_text = "Action declined by user. Proceed without executing this action."
+                await self._record_step(
+                    run_row,
+                    step_index=next_idx,
+                    step_type="approval",
+                    tool_name=tool_name,
+                    input_json=json.dumps({"approved": False, "arguments": tool_args}),
+                    output_preview=obs_text,
+                )
+                yield ("tool_result", {"step_index": next_idx, "tool": tool_name, "ok": False, "preview": obs_text})
+            else:
+                t0 = time.perf_counter()
+                tool_res = await tool.execute(tool_args, ctx)
+                t_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                obs_text = tool_res.output
+                await self._record_step(
+                    run_row,
+                    step_index=next_idx,
+                    step_type="tool_result",
+                    tool_name=tool_name,
+                    input_json=json.dumps(tool_args),
+                    output_preview=obs_text[:2000],
+                    citations=tool_res.citations,
+                    latency_ms=t_ms,
+                )
+                yield (
+                    "tool_result",
+                    {
+                        "step_index": next_idx,
+                        "tool": tool_name,
+                        "ok": tool_res.ok,
+                        "preview": obs_text[:500],
+                        "citations": tool_res.citations,
+                        "latency_ms": t_ms,
+                    },
+                )
+                if tool_res.chart_payload:
+                    yield ("chart_data", tool_res.chart_payload)
 
-        messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": obs_text})
-        async for ev in self._run_react_loop(
-            run_row=run_row,
-            messages=messages,
-            tools=tools,
-            model_spec=spec,
-            synth_spec=spec,
-            ctx=ctx,
-            max_steps=remaining_steps,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            start_wall=start_wall,
-            start_step_idx=next_idx + 1,
-        ):
-            yield ev
+            messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": obs_text})
+            async for ev in self._run_react_loop(
+                run_row=run_row,
+                messages=messages,
+                tools=tools,
+                model_spec=spec,
+                synth_spec=spec,
+                ctx=ctx,
+                max_steps=remaining_steps,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                start_wall=start_wall,
+                start_step_idx=next_idx + 1,
+            ):
+                yield ev
+        except HTTPException:
+            run_row.status = "failed"
+            await self.db.commit()
+            raise
+        except Exception as exc:
+            run_row.status = "failed"
+            await self.db.commit()
+            yield ("error", {"run_id": run_row.id, "error": str(exc)})
 
     # ---------------------------------------------------------
     # ReAct Tool Loop
@@ -440,6 +537,8 @@ class AgentOrchestrator:
         temperature: float,
         start_wall: float,
         start_step_idx: int = 1,
+        replace_history: bool = False,
+        prior_messages: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncIterator[Tuple[str, Dict[str, Any]]]:
         tool_map = {t.name: t for t in tools}
         tool_schemas = [t.to_openai_schema() for t in tools]
@@ -682,11 +781,14 @@ class AgentOrchestrator:
                 completion_tokens=completion_tokens_total,
                 is_mock=is_mock_run,
                 start_wall=start_wall,
+                replace_history=replace_history,
+                prior_messages=prior_messages,
             ):
                 yield ev
             return
 
         # Max steps exhausted -> clean synthesis pass without tools
+        t_fin = time.perf_counter()
         final_res = await self._call_llm_with_tool_fallback(
             spec=synth_spec,
             messages=[*messages, {"role": "user", "content": "Provide your best final answer summarizing all findings."}],
@@ -694,6 +796,8 @@ class AgentOrchestrator:
             max_tokens=max_tokens,
             temperature=temperature,
         )
+        fin_ms = round((time.perf_counter() - t_fin) * 1000.0, 2)
+        fin_cost = self._record_llm_cost(run_row, synth_spec, final_res)
         final_text = final_res.text if final_res.status == "success" else "Agent reached maximum steps."
         async for ev in self._finalize_run(
             run_row=run_row,
@@ -701,12 +805,14 @@ class AgentOrchestrator:
             final_text=final_text,
             model_spec=synth_spec,
             citations=collected_citations,
-            step_ms=0.0,
-            step_cost=0.0,
+            step_ms=fin_ms,
+            step_cost=fin_cost,
             prompt_tokens=prompt_tokens_total + final_res.prompt_tokens,
             completion_tokens=completion_tokens_total + final_res.completion_tokens,
             is_mock=is_mock_run or final_res.is_mock,
             start_wall=start_wall,
+            replace_history=replace_history,
+            prior_messages=prior_messages,
         ):
             yield ev
 
@@ -730,6 +836,7 @@ class AgentOrchestrator:
         step_idx = 1
 
         # Step 1: Plan sub-queries
+        t_plan = time.perf_counter()
         plan_res = await self._call_llm_with_tool_fallback(
             spec=planner_spec,
             messages=[
@@ -743,6 +850,8 @@ class AgentOrchestrator:
             max_tokens=220,
             temperature=0.2,
         )
+        plan_ms = round((time.perf_counter() - t_plan) * 1000.0, 2)
+        plan_cost = self._record_llm_cost(run_row, planner_spec, plan_res)
         queries = self._extract_research_queries(plan_res.text, prompt)
         await self._record_step(
             run_row,
@@ -751,6 +860,8 @@ class AgentOrchestrator:
             model_used=planner_spec.id,
             input_json=json.dumps({"prompt": prompt}),
             output_preview=f"Planned queries: {', '.join(queries)}",
+            latency_ms=plan_ms,
+            cost_estimate=plan_cost,
         )
         yield ("agent_plan", {"step_index": step_idx, "queries": queries, "model_used": planner_spec.id})
         step_idx += 1
@@ -867,11 +978,7 @@ class AgentOrchestrator:
             temperature=request.temperature,
         )
         syn_ms = round((time.perf_counter() - t_syn) * 1000.0, 2)
-        syn_cost = (
-            0.0
-            if syn_res.is_mock
-            else round(((syn_res.prompt_tokens + syn_res.completion_tokens) / 1000.0) * synth_spec.cost_per_1k_tokens, 6)
-        )
+        syn_cost = self._record_llm_cost(run_row, synth_spec, syn_res)
         final_text = syn_res.text or "Research complete."
         if syn_res.is_mock and all_citations:
             refs = "\n".join(f"- [{c['title']}]({c['url']})" for c in all_citations if c.get("url"))
@@ -889,6 +996,8 @@ class AgentOrchestrator:
             completion_tokens=plan_res.completion_tokens + syn_res.completion_tokens,
             is_mock=syn_res.is_mock,
             start_wall=start_wall,
+            replace_history=request.replace_history,
+            prior_messages=request.prior_messages,
         ):
             yield ev
 
@@ -920,6 +1029,7 @@ class AgentOrchestrator:
             temperature=0.4,
         )
         ms_a = round((time.perf_counter() - t_a) * 1000.0, 2)
+        cost_a = self._record_llm_cost(run_row, model_a, res_a)
         await self._record_step(
             run_row,
             step_index=1,
@@ -927,6 +1037,7 @@ class AgentOrchestrator:
             model_used=model_a.id,
             output_preview=res_a.text[:1500],
             latency_ms=ms_a,
+            cost_estimate=cost_a,
         )
         yield (
             "tool_result",
@@ -957,6 +1068,7 @@ class AgentOrchestrator:
             temperature=0.4,
         )
         ms_b = round((time.perf_counter() - t_b) * 1000.0, 2)
+        cost_b = self._record_llm_cost(run_row, model_b, res_b)
         await self._record_step(
             run_row,
             step_index=2,
@@ -964,6 +1076,7 @@ class AgentOrchestrator:
             model_used=model_b.id,
             output_preview=res_b.text[:1500],
             latency_ms=ms_b,
+            cost_estimate=cost_b,
         )
         yield (
             "tool_result",
@@ -999,6 +1112,7 @@ class AgentOrchestrator:
             temperature=0.3,
         )
         ms_j = round((time.perf_counter() - t_j) * 1000.0, 2)
+        cost_j = self._record_llm_cost(run_row, judge_model, res_j)
         verdict_text = res_j.text or res_a.text
         if res_j.is_mock:
             verdict_text = (
@@ -1015,11 +1129,13 @@ class AgentOrchestrator:
             model_spec=judge_model,
             citations=[],
             step_ms=ms_j,
-            step_cost=0.0,
+            step_cost=cost_j,
             prompt_tokens=res_a.prompt_tokens + res_b.prompt_tokens + res_j.prompt_tokens,
             completion_tokens=res_a.completion_tokens + res_b.completion_tokens + res_j.completion_tokens,
             is_mock=res_j.is_mock,
             start_wall=start_wall,
+            replace_history=request.replace_history,
+            prior_messages=request.prior_messages,
         ):
             yield ev
 
@@ -1063,6 +1179,7 @@ class AgentOrchestrator:
         if csv_res.chart_payload:
             yield ("chart_data", csv_res.chart_payload)
 
+        t_syn = time.perf_counter()
         syn_res = await self._call_llm_with_tool_fallback(
             spec=model_spec,
             messages=[
@@ -1076,6 +1193,8 @@ class AgentOrchestrator:
             max_tokens=request.max_tokens,
             temperature=0.2,
         )
+        syn_ms = round((time.perf_counter() - t_syn) * 1000.0, 2)
+        syn_cost = self._record_llm_cost(run_row, model_spec, syn_res)
         final_text = syn_res.text or csv_res.output
         if syn_res.is_mock:
             final_text = f"### Dataset Analysis\n\n```\n{csv_res.output}\n```\n\n{final_text}"
@@ -1086,12 +1205,14 @@ class AgentOrchestrator:
             final_text=final_text,
             model_spec=model_spec,
             citations=[],
-            step_ms=t_ms,
-            step_cost=0.0,
+            step_ms=syn_ms,
+            step_cost=syn_cost,
             prompt_tokens=syn_res.prompt_tokens,
             completion_tokens=syn_res.completion_tokens,
             is_mock=syn_res.is_mock,
             start_wall=start_wall,
+            replace_history=request.replace_history,
+            prior_messages=request.prior_messages,
         ):
             yield ev
 
@@ -1112,6 +1233,8 @@ class AgentOrchestrator:
             return ProviderResult(status="error", text="", error=f"Provider '{spec.provider}' unavailable")
 
         breaker = self.circuits.get(spec.id)
+        if not breaker.allow_request():
+            return ProviderResult(status="error", text="", error=f"Circuit breaker open for '{spec.id}'")
         res = await provider.complete(
             model_id=spec.provider_model_id,
             messages=messages,
@@ -1169,8 +1292,21 @@ class AgentOrchestrator:
         else:
             breaker.record_failure()
             if "(404)" in (res.error or ""):
-                await resolve_live_model_ids({spec.provider: provider}, self.provider_keys, force_refresh=True)
+                await resolve_live_model_ids(
+                    {spec.provider: provider},
+                    self.provider_keys,
+                    force_refresh=True,
+                    owner_user_id=self.user_id,
+                )
         return res
+
+    @staticmethod
+    def _record_llm_cost(run_row: AgentRun, spec: ModelSpec, res: ProviderResult) -> float:
+        if res.status != "success" or res.is_mock:
+            return 0.0
+        step_cost = round(((res.prompt_tokens + res.completion_tokens) / 1000.0) * spec.cost_per_1k_tokens, 6)
+        run_row.total_cost = round(float(run_row.total_cost or 0.0) + step_cost, 6)
+        return step_cost
 
     async def _finalize_run(
         self,
@@ -1185,6 +1321,8 @@ class AgentOrchestrator:
         completion_tokens: int,
         is_mock: bool,
         start_wall: float,
+        replace_history: bool = False,
+        prior_messages: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncIterator[Tuple[str, Dict[str, Any]]]:
         await self._record_step(
             run_row,
@@ -1210,7 +1348,15 @@ class AgentOrchestrator:
                 if sess.title == "New Chat":
                     sess.title = run_row.prompt[:60] + ("..." if len(run_row.prompt) > 60 else "")
                 sess.updated_at = now
-                self.db.add(ChatMessage(session_id=sess.id, role="user", content=run_row.prompt, created_at=now))
+                if replace_history and prior_messages is not None:
+                    await self.db.execute(delete(ChatMessage).where(ChatMessage.session_id == sess.id))
+                    non_system = [m for m in prior_messages if m.get("role") != "system"]
+                    for idx, pm in enumerate(non_system):
+                        is_last_user = idx == len(non_system) - 1 and pm.get("role") == "user"
+                        content_text = run_row.prompt if is_last_user else str(pm.get("content", ""))
+                        self.db.add(ChatMessage(session_id=sess.id, role=pm["role"], content=content_text, created_at=now))
+                else:
+                    self.db.add(ChatMessage(session_id=sess.id, role="user", content=run_row.prompt, created_at=now))
                 self.db.add(
                     ChatMessage(
                         session_id=sess.id,
@@ -1308,11 +1454,14 @@ class AgentOrchestrator:
         agent_def: Optional[AgentDefinition],
         tools: List[AgentTool],
         mode: str,
+        user_system_prompt: Optional[str] = None,
     ) -> str:
         parts: List[str] = []
         persona = AuthService.build_persona_prefix(self.user)
         if persona:
             parts.append(persona)
+        if (user_system_prompt or "").strip():
+            parts.append(user_system_prompt.strip()[:8000])
 
         memories = (
             await self.db.execute(

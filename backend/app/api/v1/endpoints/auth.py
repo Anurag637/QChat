@@ -1,4 +1,5 @@
 import re
+import time
 from typing import List, Optional
 from urllib.parse import urlencode
 
@@ -7,8 +8,14 @@ from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.deps import get_optional_current_user, require_authenticated_user
+from backend.app.cache.store import get_cache
 from backend.app.core.config import get_settings
-from backend.app.core.security import create_oauth_state_token, verify_oauth_state_token
+from backend.app.core.security import (
+    create_oauth_state_token,
+    decode_session_token,
+    extract_session_token,
+    verify_oauth_state_token,
+)
 from backend.app.db.models import User
 from backend.app.db.session import get_db
 from backend.app.resilience.rate_limiter import (
@@ -46,8 +53,17 @@ def _set_session_cookie(response: Response, request: Request, token: str) -> Non
     )
 
 
-def _clear_session_cookie(response: Response) -> None:
-    response.delete_cookie(key=get_settings().SESSION_COOKIE_NAME, path="/")
+def _clear_session_cookie(response: Response, request: Optional[Request] = None) -> None:
+    is_https = bool(
+        request and (request.url.scheme == "https" or request.headers.get("X-Forwarded-Proto", "") == "https")
+    )
+    response.delete_cookie(
+        key=get_settings().SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+    )
 
 
 def _google_redirect_uri(request: Request) -> str:
@@ -136,8 +152,15 @@ async def login(
 
 
 @router.post("/logout")
-async def logout(response: Response) -> dict:
-    _clear_session_cookie(response)
+async def logout(request: Request, response: Response) -> dict:
+    tok = extract_session_token(request)
+    claims = decode_session_token(tok)
+    if claims and claims.get("jti"):
+        exp = float(claims.get("exp") or 0)
+        ttl = max(60, int(exp - time.time())) if exp > time.time() else get_settings().SESSION_TTL_SECONDS
+        cache = await get_cache()
+        await cache.setex(f"revoked_jwt:{claims['jti']}", ttl, "1")
+    _clear_session_cookie(response, request)
     return {"status": "logged_out"}
 
 

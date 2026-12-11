@@ -31,7 +31,7 @@ class ShadowComparisonSchema(BaseModel):
 class RouteAnalyzeRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=32000)
     preferred_model: Optional[str] = None
-    routing_policy: str = Field(default="balanced")
+    routing_policy: Optional[str] = Field(default=None)
     guardrails_mode: Optional[str] = Field(default=None, pattern="^(off|audit|redact|block)$")
     max_cost_usd: Optional[float] = Field(default=None, gt=0.0, le=10.0)
     max_tokens: int = Field(default=1024, ge=16, le=8192)
@@ -72,7 +72,7 @@ class RouteAnalyzeResponse(BaseModel):
 class ArenaRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=32000)
     models: Optional[List[str]] = Field(default=None, min_length=2, max_length=4)
-    max_tokens: int = Field(default=512, ge=16, le=4096)
+    max_tokens: int = Field(default=512, ge=16, le=8192)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     guardrails_mode: Optional[str] = Field(default=None, pattern="^(off|audit|redact|block)$")
 

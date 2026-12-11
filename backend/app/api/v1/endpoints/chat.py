@@ -42,8 +42,9 @@ async def chat_completions(
         user=user,
     )
     if payload.stream:
+        prepared = await service.prepare_stream(payload)
         return StreamingResponse(
-            service.stream(payload),
+            service.stream(payload, prepared=prepared),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -53,7 +54,7 @@ async def chat_completions(
     return await service.complete(payload)
 
 
-@router.post("/feedback")
+@router.post("/feedback", dependencies=[Depends(enforce_rate_limit)])
 async def submit_chat_feedback(
     payload: ChatFeedbackRequest,
     request: Request,

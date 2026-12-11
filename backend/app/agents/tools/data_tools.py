@@ -9,6 +9,16 @@ from backend.app.agents.tools.base import AgentContext, AgentTool, ToolExecution
 from backend.app.db.models import UserDocument
 
 
+_ID_LIKE_COLS = {"id", "row", "index", "year", "code", "zip", "postal_code"}
+
+
+def _parse_numeric_value(raw: str) -> float:
+    cleaned = (raw or "").strip().replace(",", "").lstrip("$€£¥₹").rstrip("%").strip()
+    if not cleaned:
+        raise ValueError("Empty value")
+    return float(cleaned)
+
+
 def summarize_csv_content(filename: str, csv_text: str) -> Dict[str, Any]:
     """Parse CSV text cleanly and return column stats + chartable numeric series without code exec."""
     reader = csv.DictReader(io.StringIO(csv_text.strip()))
@@ -34,7 +44,7 @@ def summarize_csv_content(filename: str, csv_text: str) -> Dict[str, Any]:
                 continue
             counts[val] = counts.get(val, 0) + 1
             try:
-                nums.append(float(val.replace(",", "")))
+                nums.append(_parse_numeric_value(val))
             except ValueError:
                 pass
         if nums and len(nums) >= max(1, len(rows) // 3):
@@ -50,12 +60,17 @@ def summarize_csv_content(filename: str, csv_text: str) -> Dict[str, Any]:
             categorical_top[col] = dict(top)
 
     chart_series: List[Dict[str, Any]] = []
+    chart_title = f"{filename}: Summary"
     if numeric_stats:
         label_col = next((c for c in fields if c not in numeric_stats), None)
-        first_metric = next(iter(numeric_stats))
+        first_metric = next(
+            (c for c in numeric_stats if c.lower() not in _ID_LIKE_COLS),
+            next(iter(numeric_stats)),
+        )
+        chart_title = f"{filename}: {first_metric}"
         for idx, r in enumerate(rows[:12]):
             try:
-                val = float((r.get(first_metric) or "").replace(",", ""))
+                val = _parse_numeric_value(r.get(first_metric) or "")
             except ValueError:
                 continue
             label = (r.get(label_col) or f"Row {idx + 1}") if label_col else f"Row {idx + 1}"
@@ -68,7 +83,7 @@ def summarize_csv_content(filename: str, csv_text: str) -> Dict[str, Any]:
         "numeric_stats": numeric_stats,
         "categorical_top": categorical_top,
         "chart": {
-            "title": f"{filename}: {next(iter(numeric_stats), 'Summary')}",
+            "title": chart_title,
             "series": chart_series,
         }
         if chart_series
@@ -105,17 +120,20 @@ class CsvAnalyzeTool(AgentTool):
                 None,
             )
             if chosen:
-                from backend.app.db.models import UserDocumentChunk
-
-                chunks = (
-                    await ctx.db.execute(
-                        select(UserDocumentChunk)
-                        .where(UserDocumentChunk.document_id == chosen.id)
-                        .order_by(UserDocumentChunk.chunk_index.asc())
-                    )
-                ).scalars().all()
-                raw_csv = "".join(c.content_text for c in chunks)
                 target_name = chosen.filename
+                if chosen.raw_content:
+                    raw_csv = chosen.raw_content
+                else:
+                    from backend.app.db.models import UserDocumentChunk
+
+                    chunks = (
+                        await ctx.db.execute(
+                            select(UserDocumentChunk)
+                            .where(UserDocumentChunk.document_id == chosen.id)
+                            .order_by(UserDocumentChunk.chunk_index.asc())
+                        )
+                    ).scalars().all()
+                    raw_csv = "\n".join(c.content_text for c in chunks)
 
         if not raw_csv:
             return ToolExecutionResult(ok=False, output="No CSV attachment or uploaded CSV document found for this user.")

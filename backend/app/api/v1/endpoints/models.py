@@ -57,11 +57,7 @@ def _spec_to_info(m: ModelSpec, request: Request) -> ModelInfo:
 
 
 def _visible_models_for_user(user_id: Optional[str]) -> List[ModelSpec]:
-    return [
-        m
-        for m in model_registry.list_models()
-        if not (m.is_custom and m.owner_user_id is not None and m.owner_user_id != user_id)
-    ]
+    return [m for m in model_registry.list_models() if m.is_visible_to(user_id)]
 
 
 @router.get("", response_model=List[ModelInfo])
@@ -215,7 +211,7 @@ async def sync_providers_catalog(
     uid = user.id if user else None
     await CustomModelService.sync_from_db(db, user_id=uid)
     byok = await resolve_effective_provider_keys(request, db, user)
-    data = await sync_all_live_providers(get_providers(request), byok)
+    data = await sync_all_live_providers(get_providers(request), byok, owner_user_id=uid)
     return ProviderSyncResponse(
         synced_providers=data["synced_providers"],
         total_models=data["total_models"],

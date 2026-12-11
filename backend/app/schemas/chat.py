@@ -35,7 +35,7 @@ class ChatCompletionRequest(BaseModel):
     messages: List[ChatMessagePayload] = Field(..., min_length=1, max_length=100)
     session_id: Optional[str] = None
     preferred_model: Optional[str] = None
-    routing_policy: str = Field(default="balanced")
+    routing_policy: Optional[str] = Field(default=None)
     max_tokens: int = Field(default=1024, ge=16, le=8192)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     stream: bool = False
@@ -64,7 +64,7 @@ class ChatSessionCreateRequest(BaseModel):
     title: str = Field(default="New Chat", min_length=1, max_length=200)
     system_prompt: str = Field(default="", max_length=8000)
     preferred_model: Optional[str] = None
-    routing_policy: str = Field(default="balanced")
+    routing_policy: Optional[str] = Field(default=None)
 
 
 class ChatSessionUpdateRequest(BaseModel):

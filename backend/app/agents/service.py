@@ -98,7 +98,7 @@ def _chunk_text(text: str, chunk_size: int = 900, overlap: int = 120) -> List[st
     chunks: List[str] = []
     start = 0
     length = len(clean)
-    while start < length and len(chunks) < 150:
+    while start < length and len(chunks) < 400:
         end = min(length, start + chunk_size)
         if end < length:
             nl = clean.rfind("\n", start + chunk_size // 2, end)
@@ -160,9 +160,14 @@ class AgentService:
         return [self._to_agent_resp(r) for r in rows]
 
     async def create_agent(self, payload: AgentDefinitionCreateRequest) -> AgentDefinitionResponse:
+        from backend.app.services.model_service import CustomModelService
+
+        await CustomModelService.sync_from_db(self.db, user_id=self.user_id)
         for mid in (payload.planner_model, payload.synthesizer_model):
-            if mid and model_registry.get(mid) is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Model '{mid}' not found.")
+            if mid:
+                spec = model_registry.get(mid)
+                if spec is None or not spec.is_visible_to(self.user_id):
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Model '{mid}' not found.")
 
         row = AgentDefinition(
             id=f"agt_{uuid.uuid4().hex[:14]}",
@@ -250,6 +255,7 @@ class AgentService:
             mime_type=payload.mime_type.strip()[:100] or "text/plain",
             char_count=len(payload.content),
             chunk_count=len(chunks),
+            raw_content=payload.content,
             created_at=now,
         )
         self.db.add(doc)

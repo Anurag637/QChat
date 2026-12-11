@@ -12,6 +12,8 @@
   --bg-sidebar-dark: #11151f;
   --bg-surface-light: #f8fafc;
   --bg-surface-dark: #161b26;
+  --bg-elevated-light: #eef2f7;
+  --bg-elevated-dark: #1c2230;
   --bg-hover-light: #e8eef6;
   --bg-hover-dark: #202737;
 
@@ -27,12 +29,12 @@
   --control-border-light: #7c8ca3;
   --control-border-dark: #45546e;
 
-  --accent-light: #2563eb;
+  --accent-light: #1d4ed8;
   --accent-dark: #4f8ff7;
   --accent-soft-light: #dbeafe;
   --accent-soft-dark: #172742;
   --accent-ink-light: #ffffff;
-  --accent-ink-dark: #ffffff;
+  --accent-ink-dark: #071124;
 
   --ok-light: #047857;
   --ok-dark: #34d399;
@@ -47,6 +49,7 @@
   --bg-canvas: var(--bg-canvas-light);
   --bg-sidebar: var(--bg-sidebar-light);
   --bg-surface: var(--bg-surface-light);
+  --bg-elevated: var(--bg-elevated-light);
   --bg-hover: var(--bg-hover-light);
   --text-main: var(--text-main-light);
   --text-muted: var(--text-muted-light);
@@ -63,6 +66,7 @@
   --scrollbar-track: transparent;
 
   --icon-chat: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'/%3E%3C/svg%3E");
+  --icon-agents: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='4' y='8' width='16' height='12' rx='3'/%3E%3Cpath d='M12 4v4M9 13h.01M15 13h.01M9 17h6'/%3E%3C/svg%3E");
   --icon-lab: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 3h6M10 3v6l-4.5 9A2 2 0 0 0 7.3 21h9.4a2 2 0 0 0 1.8-2.9L14 9V3'/%3E%3C/svg%3E");
   --icon-keys: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='7.5' cy='15.5' r='5.5'/%3E%3Cpath d='m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3'/%3E%3C/svg%3E");
   --icon-metrics: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 3v18h18M7 14l4-4 4 3 5-6'/%3E%3C/svg%3E");
@@ -73,6 +77,7 @@
     --bg-canvas: var(--bg-canvas-dark);
     --bg-sidebar: var(--bg-sidebar-dark);
     --bg-surface: var(--bg-surface-dark);
+    --bg-elevated: var(--bg-elevated-dark);
     --bg-hover: var(--bg-hover-dark);
     --text-main: var(--text-main-dark);
     --text-muted: var(--text-muted-dark);
@@ -91,6 +96,7 @@
     --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
     --bg-sidebar: light-dark(var(--bg-sidebar-light), var(--bg-sidebar-dark));
     --bg-surface: light-dark(var(--bg-surface-light), var(--bg-surface-dark));
+    --bg-elevated: light-dark(var(--bg-elevated-light), var(--bg-elevated-dark));
     --bg-hover: light-dark(var(--bg-hover-light), var(--bg-hover-dark));
     --text-main: light-dark(var(--text-main-light), var(--text-main-dark));
     --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
@@ -115,6 +121,46 @@
 
 :root:has(> head > meta[name="color-scheme"][content="light"]) {
   color-scheme: light;
+}
+
+@supports not (color: light-dark(white, black)) {
+  :root:has(> head > meta[name="color-scheme"][content="light"]) {
+    --bg-canvas: var(--bg-canvas-light);
+    --bg-sidebar: var(--bg-sidebar-light);
+    --bg-surface: var(--bg-surface-light);
+    --bg-elevated: var(--bg-elevated-light);
+    --bg-hover: var(--bg-hover-light);
+    --text-main: var(--text-main-light);
+    --text-muted: var(--text-muted-light);
+    --hairline: var(--hairline-light);
+    --control-border: var(--control-border-light);
+    --accent: var(--accent-light);
+    --accent-soft: var(--accent-soft-light);
+    --accent-ink: var(--accent-ink-light);
+    --ok: var(--ok-light);
+    --warn: var(--warn-light);
+    --err: var(--err-light);
+    --shadow-composer: var(--shadow-composer-light);
+  }
+
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+    --bg-canvas: var(--bg-canvas-dark);
+    --bg-sidebar: var(--bg-sidebar-dark);
+    --bg-surface: var(--bg-surface-dark);
+    --bg-elevated: var(--bg-elevated-dark);
+    --bg-hover: var(--bg-hover-dark);
+    --text-main: var(--text-main-dark);
+    --text-muted: var(--text-muted-dark);
+    --hairline: var(--hairline-dark);
+    --control-border: var(--control-border-dark);
+    --accent: var(--accent-dark);
+    --accent-soft: var(--accent-soft-dark);
+    --accent-ink: var(--accent-ink-dark);
+    --ok: var(--ok-dark);
+    --warn: var(--warn-dark);
+    --err: var(--err-dark);
+    --shadow-composer: var(--shadow-composer-dark);
+  }
 }
 
 .icon-sun,
@@ -349,6 +395,7 @@ body.sidebar-collapsed .sidebar {
 }
 
 #tab-btn-chat { --icon-start: var(--icon-chat); }
+#tab-btn-agents { --icon-start: var(--icon-agents); }
 #tab-btn-lab { --icon-start: var(--icon-lab); }
 #tab-btn-providers { --icon-start: var(--icon-keys); }
 #tab-btn-metrics { --icon-start: var(--icon-metrics); }
@@ -1824,6 +1871,7 @@ button:disabled {
 .model-select option {
   padding: 0.48rem 0.65rem;
   border-radius: 8px;
+  background-color: var(--bg-surface);
   color: var(--text-main);
   cursor: pointer;
 }
@@ -2100,7 +2148,7 @@ progress.score-progress::-moz-progress-bar {
 
 .arena-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.8rem;
 }
 
@@ -2112,6 +2160,7 @@ progress.score-progress::-moz-progress-bar {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+  min-inline-size: 0;
 }
 
 .score-breakdown {
@@ -2452,6 +2501,7 @@ dialog::backdrop {
 .keys-dialog {
   width: min(560px, 92dvw);
   max-height: 88dvh;
+  overflow-y: auto;
   margin: auto;
   padding: 0;
   border-radius: 18px;
@@ -2526,7 +2576,7 @@ dialog::backdrop {
   height: 30px;
   border-radius: 999px;
   background-color: var(--accent);
-  color: #ffffff;
+  color: var(--accent-ink);
   font-size: 0.8rem;
   font-weight: 700;
   display: inline-flex;
@@ -2684,6 +2734,7 @@ body.shared-viewer-mode .msg-edit-btn,
 body.shared-viewer-mode .msg-regen-btn,
 body.shared-viewer-mode .msg-retry-select,
 body.shared-viewer-mode .msg-arena-btn,
+body.shared-viewer-mode .msg-feedback-btn,
 body.shared-viewer-mode .msg-feedback-row {
   display: none;
 }
@@ -2787,6 +2838,8 @@ body.shared-viewer-mode .msg-feedback-row {
 .agent-chart-card {
   margin-block: 0.6rem;
   padding: 0.75rem 0.9rem;
+  width: min(100%, 560px);
+  align-self: stretch;
   border-radius: 12px;
   border: 1px solid var(--hairline);
   background-color: var(--bg-surface);
@@ -2797,10 +2850,22 @@ body.shared-viewer-mode .msg-feedback-row {
 
 .agent-chart-row {
   display: grid;
-  grid-template-columns: minmax(90px, 160px) 1fr auto;
+  grid-template-columns: minmax(90px, 160px) minmax(90px, 1fr) auto;
   align-items: center;
   gap: 0.6rem;
   font-size: 0.78rem;
+}
+
+.agent-chart-row progress.score-progress {
+  width: 100%;
+  min-inline-size: 80px;
+}
+
+@media (max-width: 640px) {
+  .agent-chart-row {
+    grid-template-columns: 1fr;
+    gap: 0.25rem;
+  }
 }
 
 .agent-tools-checks {
@@ -2842,7 +2907,13 @@ body.shared-viewer-mode .msg-feedback-row {
   }
 
   .header-right {
+    flex-wrap: wrap;
     gap: 0.35rem;
+  }
+
+  .api-key-bar input {
+    max-inline-size: 135px;
+    font-size: 0.78rem;
   }
 
   .header-right button {

@@ -15,11 +15,26 @@ _MAX_FETCH_BYTES = 262_144
 _MAX_TEXT_CHARS = 5500
 
 
+_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
 def _is_forbidden_ip(ip_obj: ipaddress._BaseAddress) -> bool:
-    if ip_obj.version == 6 and getattr(ip_obj, "ipv4_mapped", None) is not None:
-        return _is_forbidden_ip(ip_obj.ipv4_mapped)
+    if ip_obj.version == 6:
+        if getattr(ip_obj, "ipv4_mapped", None) is not None:
+            return _is_forbidden_ip(ip_obj.ipv4_mapped)
+        if getattr(ip_obj, "sixtofour", None) is not None and _is_forbidden_ip(ip_obj.sixtofour):
+            return True
+        if getattr(ip_obj, "teredo", None) is not None:
+            return True
+        if ip_obj in _NAT64_NET:
+            embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            return _is_forbidden_ip(embedded_v4)
+        if ip_obj in _NAT64_LOCAL_NET:
+            return True
     return bool(
-        ip_obj.is_private
+        not ip_obj.is_global
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast
@@ -164,24 +179,55 @@ class _DuckDuckGoParser(HTMLParser):
             self._cur_snippet.append(data)
 
 
+async def _bounded_get(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: Dict[str, str],
+    max_bytes: int,
+) -> Tuple[int, Dict[str, str], str, str]:
+    """Fetch HTTP GET body capped cleanly at max_bytes to prevent unbounded memory downloads."""
+    if hasattr(client, "stream"):
+        async with client.stream("GET", url, headers=headers, follow_redirects=False) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                return resp.status_code, dict(resp.headers), str(resp.url), ""
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=16384):
+                remaining = max_bytes - len(buf)
+                if remaining <= 0:
+                    break
+                buf.extend(chunk[:remaining])
+                if len(buf) >= max_bytes:
+                    break
+            encoding = resp.encoding or "utf-8"
+            return resp.status_code, dict(resp.headers), str(resp.url), bytes(buf).decode(encoding, errors="replace")
+    resp = await client.get(url, headers=headers, follow_redirects=False)
+    return resp.status_code, dict(resp.headers), str(resp.url), resp.text[:max_bytes]
+
+
 async def _fetch_with_ssrf_redirects(
     client: httpx.AsyncClient,
     url: str,
     headers: Dict[str, str],
     resolver: Optional[Any] = None,
     max_redirects: int = 3,
-) -> httpx.Response:
+    max_bytes: int = _MAX_FETCH_BYTES,
+) -> Tuple[int, Dict[str, str], str, str]:
     current = await validate_public_http_url(url, resolver=resolver)
     for _ in range(max_redirects + 1):
-        resp = await client.get(current, headers=headers, follow_redirects=False)
-        if resp.status_code in (301, 302, 303, 307, 308):
-            location = resp.headers.get("Location") or ""
+        status_code, resp_headers, final_url, body_text = await _bounded_get(
+            client,
+            current,
+            headers=headers,
+            max_bytes=max_bytes,
+        )
+        if status_code in (301, 302, 303, 307, 308):
+            location = resp_headers.get("location") or resp_headers.get("Location") or ""
             if not location:
                 raise ValueError("Empty HTTP redirect location.")
             next_url = urljoin(current, location)
             current = await validate_public_http_url(next_url, resolver=resolver)
             continue
-        return resp
+        return status_code, resp_headers, final_url, body_text
     raise ValueError("Too many HTTP redirects.")
 
 
@@ -209,16 +255,17 @@ class WebSearchTool(AgentTool):
         client = ctx.http_client or httpx.AsyncClient(timeout=10.0)
         try:
             search_url = f"https://html.duckduckgo.com/html/?{urlencode({'q': query})}"
-            resp = await client.get(
+            status_code, _, _, body_text = await _bounded_get(
+                client,
                 search_url,
                 headers={"User-Agent": "QChat-Agent/4.0 (+https://qchat-eta.vercel.app)"},
-                follow_redirects=False,
+                max_bytes=300_000,
             )
-            if resp.status_code >= 400:
-                return ToolExecutionResult(ok=False, output=f"Search request returned HTTP {resp.status_code}.")
+            if status_code >= 400:
+                return ToolExecutionResult(ok=False, output=f"Search request returned HTTP {status_code}.")
 
             parser = _DuckDuckGoParser()
-            parser.feed(resp.text[:300_000])
+            parser.feed(body_text)
             items = parser.results[:limit]
             if not items:
                 return ToolExecutionResult(
@@ -261,18 +308,18 @@ class WebFetchTool(AgentTool):
         owns_client = ctx.http_client is None
         client = ctx.http_client or httpx.AsyncClient(timeout=10.0)
         try:
-            resp = await _fetch_with_ssrf_redirects(
+            status_code, resp_headers, final_url, raw_body = await _fetch_with_ssrf_redirects(
                 client,
                 raw_url,
                 headers={"User-Agent": "QChat-Agent/4.0 (+https://qchat-eta.vercel.app)"},
                 resolver=ctx.url_resolver,
+                max_bytes=_MAX_FETCH_BYTES,
             )
-            if resp.status_code >= 400:
-                return ToolExecutionResult(ok=False, output=f"Fetch returned HTTP {resp.status_code} for {raw_url}.")
+            if status_code >= 400:
+                return ToolExecutionResult(ok=False, output=f"Fetch returned HTTP {status_code} for {raw_url}.")
 
-            ctype = (resp.headers.get("content-type") or "").lower()
-            raw_body = resp.text[:_MAX_FETCH_BYTES]
-            title = str(resp.url)
+            ctype = (resp_headers.get("content-type") or resp_headers.get("Content-Type") or "").lower()
+            title = final_url
             if "html" in ctype or "<html" in raw_body[:300].lower():
                 parser = _VisibleTextParser()
                 parser.feed(raw_body)
@@ -285,7 +332,6 @@ class WebFetchTool(AgentTool):
             snippet = extracted[:_MAX_TEXT_CHARS]
             if len(extracted) > _MAX_TEXT_CHARS:
                 snippet += "\n...[truncated]"
-            final_url = str(resp.url)
             wrapped = f"[UNTRUSTED_WEB_CONTENT url={final_url!r}]\nTitle: {title}\n\n{snippet}\n[/UNTRUSTED_WEB_CONTENT]"
             return ToolExecutionResult(
                 ok=True,

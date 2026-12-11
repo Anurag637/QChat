@@ -166,6 +166,16 @@ def _run_schema_migrations(sync_conn) -> None:
         if "citations_json" not in cols:
             sync_conn.execute(text("ALTER TABLE agent_steps ADD COLUMN citations_json TEXT"))
 
+    if inspector.has_table("users"):
+        cols = {c["name"] for c in inspector.get_columns("users")}
+        if "token_version" not in cols:
+            sync_conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"))
+
+    if inspector.has_table("user_documents"):
+        cols = {c["name"] for c in inspector.get_columns("user_documents")}
+        if "raw_content" not in cols:
+            sync_conn.execute(text("ALTER TABLE user_documents ADD COLUMN raw_content TEXT"))
+
 
 async def ensure_schema_ready(database_url: Optional[str] = None) -> None:
     """Idempotently ensure DB tables exist, loop bindings are fresh, and defaults are seeded."""

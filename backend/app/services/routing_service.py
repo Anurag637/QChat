@@ -345,7 +345,7 @@ class RoutingService:
         if request.models:
             for mid in request.models:
                 spec = model_registry.get(mid)
-                if spec is None or (spec.is_custom and spec.owner_user_id not in (None, self.user_id)):
+                if spec is None or not spec.is_visible_to(self.user_id):
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Model '{mid}' not found.")
                 if spec not in specs:
                     specs.append(spec)
@@ -469,7 +469,7 @@ class RoutingService:
     ) -> Optional[ModelSpec]:
         if requested_shadow:
             spec = model_registry.get(requested_shadow)
-            if spec is None:
+            if spec is None or not spec.is_visible_to(self.user_id):
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Shadow model '{requested_shadow}' is not registered.",

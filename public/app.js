@@ -34,6 +34,7 @@ const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "im
 let cachedModels = [];
 let cachedTemplates = [];
 let cachedSessions = [];
+let cachedAgents = [];
 let sessionsFetchSeq = 0;
 let activeSessionId = null;
 let chatHistory = [];
@@ -60,6 +61,27 @@ function currentMirroredSessionsKey() {
   return authState.authenticated && authState.user?.id
     ? `qchat_sessions_mirror_${authState.user.id}`
     : LOCAL_SESSIONS_KEY;
+}
+
+function isSafeImageDataUrl(rawUrl) {
+  return /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(String(rawUrl || "").trim());
+}
+
+function isLikelyTextFile(file) {
+  const name = (file.name || "").toLowerCase();
+  const mime = (file.type || "").toLowerCase();
+  if (mime.startsWith("text/")) return true;
+  if (mime === "application/json" || mime === "application/yaml" || mime === "application/x-yaml" || mime === "application/sql") {
+    return true;
+  }
+  return /\.(txt|md|markdown|csv|tsv|json|ya?ml|py|js|mjs|cjs|ts|tsx|jsx|sql|html?|css|sh|bash|xml|log|ini|toml|env|cfg)$/i.test(name);
+}
+
+function selectValueIfValid(selectEl, value, fallback = "") {
+  if (!selectEl) return;
+  const target = value || fallback;
+  const exists = Array.from(selectEl.options).some((opt) => opt.value === target);
+  selectEl.value = exists ? target : fallback;
 }
 
 function clearElement(node) {
@@ -391,8 +413,12 @@ function activateTab(selectedBtn) {
     const panel = tabPanels.get(btn.id);
     if (panel) {
       panel.hidden = !isSelected;
-      if (isSelected) panel.setAttribute("tabindex", "0");
-      else panel.removeAttribute("tabindex");
+      if (isSelected) {
+        panel.setAttribute("tabindex", "0");
+        if (panel.classList.contains("workspace-scroll")) panel.scrollTop = 0;
+      } else {
+        panel.removeAttribute("tabindex");
+      }
     }
   }
 
@@ -976,7 +1002,7 @@ function renderAttachmentsTray() {
     const chip = document.createElement("div");
     chip.className = "att-chip";
 
-    if (att.data_url) {
+    if (att.data_url && isSafeImageDataUrl(att.data_url)) {
       const img = document.createElement("img");
       img.className = "att-thumb";
       img.src = att.data_url;
@@ -1042,12 +1068,27 @@ async function addAttachmentFiles(fileList) {
       continue;
     }
 
+    if (!isLikelyTextFile(file)) {
+      setStatus("chat-status", `Unsupported file type for ${file.name}. Attach images or plain-text/code/CSV files.`, true);
+      continue;
+    }
+
     try {
       const rawText = await file.text();
-      const textContent =
-        rawText.length > MAX_TEXT_CHARS
-          ? `${rawText.slice(0, MAX_TEXT_CHARS)}\n\n[Truncated to ${MAX_TEXT_CHARS} chars]`
-          : rawText;
+      if (rawText.includes("\u0000")) {
+        setStatus("chat-status", `${file.name} appears to contain binary data and was skipped.`, true);
+        continue;
+      }
+      let textContent = rawText;
+      if (rawText.length > MAX_TEXT_CHARS) {
+        const sliced = rawText.slice(0, MAX_TEXT_CHARS);
+        if ((file.name || "").toLowerCase().endsWith(".csv")) {
+          const lastNl = sliced.lastIndexOf("\n");
+          textContent = lastNl > 0 ? sliced.slice(0, lastNl) : sliced;
+        } else {
+          textContent = `${sliced}\n\n[Truncated to ${MAX_TEXT_CHARS} chars]`;
+        }
+      }
       pendingAttachments.push({
         name: file.name || "snippet.txt",
         mime_type: mime || "text/plain",
@@ -1145,7 +1186,7 @@ function appendChatBubble(role, content, metaSummary = "", traceDetail = "", tri
       const attRow = document.createElement("div");
       attRow.className = "user-attachments-row";
       for (const att of atts) {
-        if (att.data_url) {
+        if (att.data_url && isSafeImageDataUrl(att.data_url)) {
           const img = document.createElement("img");
           img.className = "user-att-img";
           img.src = att.data_url;
@@ -1278,14 +1319,14 @@ function appendChatBubble(role, content, metaSummary = "", traceDetail = "", tri
   let currentRequestId = options.requestId || null;
   const upBtn = document.createElement("button");
   upBtn.type = "button";
-  upBtn.className = `msg-action-btn${options.feedback === "up" ? " active-fb" : ""}`;
+  upBtn.className = `msg-action-btn msg-feedback-btn${options.feedback === "up" ? " active-fb" : ""}`;
   upBtn.textContent = "👍";
   upBtn.setAttribute("aria-label", "Good response");
   upBtn.setAttribute("aria-pressed", String(options.feedback === "up"));
 
   const downBtn = document.createElement("button");
   downBtn.type = "button";
-  downBtn.className = `msg-action-btn${options.feedback === "down" ? " active-fb" : ""}`;
+  downBtn.className = `msg-action-btn msg-feedback-btn${options.feedback === "down" ? " active-fb" : ""}`;
   downBtn.textContent = "👎";
   downBtn.setAttribute("aria-label", "Needs improvement");
   downBtn.setAttribute("aria-pressed", String(options.feedback === "down"));
@@ -1393,17 +1434,21 @@ function appendChatBubble(role, content, metaSummary = "", traceDetail = "", tri
     heading.textContent = chartPayload.title || "Dataset Chart";
     card.appendChild(heading);
 
-    const values = chartPayload.series.map((s) => Math.abs(Number(s.value) || 0));
-    const maxVal = Math.max(1, ...values);
-    for (const pt of chartPayload.series) {
+    const nums = chartPayload.series.map((s) => Number(s.value) || 0);
+    const mags = nums.map((n) => Math.abs(n));
+    const maxMag = Math.max(...mags, 1e-9);
+    const hasPositive = nums.some((n) => n > 0);
+    for (let i = 0; i < chartPayload.series.length; i++) {
+      const pt = chartPayload.series[i];
+      const rawVal = nums[i];
       const row = document.createElement("div");
       row.className = "agent-chart-row";
       const lbl = document.createElement("span");
       lbl.textContent = String(pt.label || "");
       const bar = document.createElement("progress");
       bar.className = "score-progress";
-      bar.max = maxVal;
-      bar.value = Math.max(0, Number(pt.value) || 0);
+      bar.max = maxMag;
+      bar.value = hasPositive ? Math.max(0, rawVal) : Math.abs(rawVal);
       const valSpan = document.createElement("span");
       valSpan.className = "mono num";
       valSpan.textContent = String(pt.value);
@@ -1653,6 +1698,9 @@ async function createSessionIfNeeded() {
 
 async function loadSession(sessionId) {
   try {
+    if (isSharedViewerMode) {
+      exitSharedViewerMode(false);
+    }
     let sess = null;
     const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`, {
       headers: buildHeaders(false),
@@ -1670,8 +1718,8 @@ async function loadSession(sessionId) {
     activeSessionIsPublic = Boolean(sess.is_public);
     clearEditMode();
     document.getElementById("chat-system-prompt").value = sess.system_prompt || "";
-    document.getElementById("chat-policy").value = sess.routing_policy || "balanced";
-    document.getElementById("chat-model").value = sess.preferred_model || "";
+    selectValueIfValid(document.getElementById("chat-policy"), sess.routing_policy, "balanced");
+    selectValueIfValid(document.getElementById("chat-model"), sess.preferred_model, "");
 
     activateTab(document.getElementById("tab-btn-chat"));
     chatHistory = (sess.messages || []).map((m) => ({
@@ -1715,6 +1763,13 @@ function resetChatUI() {
   renderAttachmentsTray();
   clearEditMode();
   clearChatBubbles();
+  const sysEl = document.getElementById("chat-system-prompt");
+  const modelEl = document.getElementById("chat-model");
+  const policyEl = document.getElementById("chat-policy");
+  if (sysEl) sysEl.value = "";
+  const user = authState.authenticated ? authState.user : null;
+  selectValueIfValid(modelEl, user?.preferred_model || "", "");
+  selectValueIfValid(policyEl, user?.routing_policy || "balanced", "balanced");
   updateShareButtons();
   setStatus("chat-status", "");
 }
@@ -1805,15 +1860,22 @@ async function runChatTurn(opts = {}) {
     }
 
     const modeSelection = document.getElementById("chat-mode-select")?.value || "";
-    if (modeSelection && !reuseLastUser) {
+    if (modeSelection) {
+      const selectedCustomAgent = modeSelection.startsWith("agent:")
+        ? cachedAgents.find((a) => `agent:${a.id}` === modeSelection)
+        : null;
+      const effectiveAgentMode = selectedCustomAgent ? selectedCustomAgent.mode : modeSelection;
       const csvAtt = msgAttachments.find(
-        (a) => a.text_content && ((a.name || "").toLowerCase().endsWith(".csv") || modeSelection === "analyst"),
+        (a) => a.text_content && ((a.name || "").toLowerCase().endsWith(".csv") || effectiveAgentMode === "analyst"),
       );
       const agentPayload = {
         prompt: text,
         session_id: sessionId,
         routing_policy: policy,
         stream,
+        replace_history: replaceHistory,
+        ...(replaceHistory ? { prior_messages: payloadMessages } : {}),
+        ...(sysPrompt ? { system_prompt: sysPrompt } : {}),
         ...(modeSelection.startsWith("agent:")
           ? { agent_id: modeSelection.slice(6) }
           : { mode: modeSelection }),
@@ -1821,14 +1883,18 @@ async function runChatTurn(opts = {}) {
         ...(csvAtt ? { csv_attachment_name: csvAtt.name, csv_attachment_text: csvAtt.text_content } : {}),
       };
 
-      const renderCompletedAgentMeta = (ref, stepData) => {
+      const renderCompletedAgentMeta = (ref, stepData, startStepIndex = 1) => {
         for (const st of stepData.steps || []) {
+          if ((st.step_index || 0) < startStepIndex) continue;
           ref.addAgentStep(
             st.tool_name || st.step_type,
             st.output_preview || "",
             st.model_used || st.step_type,
             st.citations || [],
           );
+        }
+        if (stepData.chart_payload) {
+          ref.renderAgentChart(stepData.chart_payload);
         }
       };
 
@@ -1861,26 +1927,53 @@ async function runChatTurn(opts = {}) {
           text,
           { turnIndex: idx },
         );
-        renderCompletedAgentMeta(ref, runData);
-        if (runData.pending_approval) {
-          ref.renderApprovalPrompt(runData.pending_approval, async (ok, cardEl) => {
-            const apRes = await fetch(`${API_BASE}/agents/runs/${encodeURIComponent(runData.run_id)}/approve`, {
-              method: "POST",
-              headers: buildHeaders(true),
-              body: JSON.stringify({ approved: ok }),
-            });
-            if (apRes.ok) {
-              const resumed = await apRes.json();
+        renderCompletedAgentMeta(ref, runData, 1);
+
+        const attachSyncApprovalHandler = (currentRunData) => {
+          if (!currentRunData.pending_approval) return;
+          const prevSteps = Number(currentRunData.total_steps || 0);
+          ref.renderApprovalPrompt(currentRunData.pending_approval, async (ok, cardEl) => {
+            try {
+              const apRes = await fetch(
+                `${API_BASE}/agents/runs/${encodeURIComponent(currentRunData.run_id)}/approve`,
+                {
+                  method: "POST",
+                  headers: buildHeaders(true),
+                  body: JSON.stringify({ approved: ok }),
+                },
+              );
+              const resumed = await apRes.json().catch(() => ({}));
+              if (!apRes.ok) {
+                throw new Error(resumed.detail || `HTTP ${apRes.status}`);
+              }
               cardEl.remove();
-              renderCompletedAgentMeta(ref, resumed);
+              renderCompletedAgentMeta(ref, resumed, prevSteps + 1);
               renderMessageContent(ref.prose, resumed.final_answer || "");
+              ref.traceSummary.textContent = `Agent (${resumed.mode}) · ${resumed.total_steps} steps · ${(resumed.total_latency_ms || 0).toFixed(0)}ms · $${(resumed.total_cost || 0).toFixed(6)}`;
+              ref.traceBody.textContent = `Run ID: ${resumed.run_id} · Status: ${resumed.status}`;
               chatHistory[idx].content = resumed.final_answer || "";
+              chatHistory[idx].latency_ms = resumed.total_latency_ms || 0;
+              chatHistory[idx].cost_estimate = resumed.total_cost || 0;
               persistLocalTurnSnapshot(text, sysPrompt, policy, preferredModel, chatHistory[idx]);
+              if (resumed.pending_approval) {
+                attachSyncApprovalHandler(resumed);
+              } else {
+                setStatus("chat-status", "");
+                refreshSessionsList();
+                checkHealth();
+                updateShareButtons();
+              }
+            } catch (err) {
+              cardEl.querySelectorAll("button").forEach((b) => {
+                b.disabled = false;
+              });
+              setStatus("chat-status", `Approval failed: ${err.message}`, true);
             }
           });
-        }
+        };
+        attachSyncApprovalHandler(runData);
         persistLocalTurnSnapshot(text, sysPrompt, policy, preferredModel, chatHistory[idx]);
-        setStatus("chat-status", "");
+        if (!runData.pending_approval) setStatus("chat-status", "");
       } else {
         chatAbortController = new AbortController();
         const res = await fetch(`${API_BASE}/agents/run`, {
@@ -1900,6 +1993,28 @@ async function runChatTurn(opts = {}) {
         let accumulated = "";
         let doneMeta = null;
         let selectedModel = `agent:${modeSelection}`;
+        let turnFinalized = false;
+
+        const finalizeStreamedAgentTurn = () => {
+          if (turnFinalized || !accumulated) return;
+          turnFinalized = true;
+          const assistantTurnIdx = chatHistory.length;
+          chatHistory.push({
+            role: "assistant",
+            content: accumulated,
+            model_used: doneMeta?.selected_model || selectedModel,
+            strategy_used: `agent:${modeSelection}`,
+            latency_ms: doneMeta?.total_latency_ms || 0,
+            cost_estimate: doneMeta?.total_cost || 0,
+            request_id: doneMeta?.request_id || null,
+          });
+          assistantRef.attachRuntimeMetadata?.(assistantTurnIdx, doneMeta?.request_id || null);
+          persistLocalTurnSnapshot(text, sysPrompt, policy, preferredModel, chatHistory[assistantTurnIdx]);
+          refreshSessionsList();
+          checkHealth();
+          updateShareButtons();
+        };
+
         const runAgentStream = async (responseObj) => {
           await streamSseFrames(responseObj, async (eventType, parsed) => {
             if (eventType === "meta") {
@@ -1931,17 +2046,28 @@ async function runChatTurn(opts = {}) {
             } else if (eventType === "approval_required") {
               setStatus("chat-status", "Awaiting your tool approval...");
               assistantRef.renderApprovalPrompt(parsed, async (ok, cardEl) => {
-                cardEl.remove();
-                const apRes = await fetch(
-                  `${API_BASE}/agents/runs/${encodeURIComponent(parsed.run_id)}/approve?stream=true`,
-                  {
-                    method: "POST",
-                    headers: buildHeaders(true),
-                    body: JSON.stringify({ approved: ok }),
-                  },
-                );
-                if (apRes.ok) {
+                try {
+                  setStatus("chat-status", ok ? "Running approved tool..." : "Declining tool and continuing...");
+                  const apRes = await fetch(
+                    `${API_BASE}/agents/runs/${encodeURIComponent(parsed.run_id)}/approve?stream=true`,
+                    {
+                      method: "POST",
+                      headers: buildHeaders(true),
+                      body: JSON.stringify({ approved: ok }),
+                    },
+                  );
+                  if (!apRes.ok) {
+                    const err = await apRes.json().catch(() => ({}));
+                    throw new Error(err.detail || `HTTP ${apRes.status}`);
+                  }
+                  cardEl.remove();
                   await runAgentStream(apRes);
+                  finalizeStreamedAgentTurn();
+                } catch (err) {
+                  cardEl.querySelectorAll("button").forEach((b) => {
+                    b.disabled = false;
+                  });
+                  setStatus("chat-status", `Approval failed: ${err.message}`, true);
                 }
               });
             } else if (eventType === "delta") {
@@ -1962,20 +2088,7 @@ async function runChatTurn(opts = {}) {
         };
 
         await runAgentStream(res);
-        if (accumulated) {
-          const assistantTurnIdx = chatHistory.length;
-          chatHistory.push({
-            role: "assistant",
-            content: accumulated,
-            model_used: doneMeta?.selected_model || selectedModel,
-            strategy_used: `agent:${modeSelection}`,
-            latency_ms: doneMeta?.total_latency_ms || 0,
-            cost_estimate: doneMeta?.total_cost || 0,
-            request_id: doneMeta?.request_id || null,
-          });
-          assistantRef.attachRuntimeMetadata?.(assistantTurnIdx, doneMeta?.request_id || null);
-          persistLocalTurnSnapshot(text, sysPrompt, policy, preferredModel, chatHistory[assistantTurnIdx]);
-        }
+        finalizeStreamedAgentTurn();
       }
 
       refreshSessionsList();
@@ -2639,8 +2752,9 @@ async function handleCreateCustomModel(e) {
       throw new Error(errBody.detail || `HTTP ${res.status}`);
     }
     const created = await res.json();
-    document.getElementById("custom-model-id").value = "";
-    document.getElementById("custom-display-name").value = "";
+    e.target.reset();
+    document.getElementById("custom-provider").value = provider;
+    document.getElementById("custom-tier").value = tier;
     setStatus("providers-status", `Registered custom model ${created.id}.`);
     await populateModelSelects();
     await loadProvidersStatus();
@@ -3162,7 +3276,7 @@ async function loadPublicSharedView(shareToken) {
   }
 }
 
-function exitSharedViewerMode() {
+function exitSharedViewerMode(resetThread = true) {
   isSharedViewerMode = false;
   document.body.classList.remove("shared-viewer-mode");
   const composerDock = document.querySelector(".composer-dock");
@@ -3172,7 +3286,7 @@ function exitSharedViewerMode() {
   const url = new URL(window.location.href);
   url.searchParams.delete("share");
   window.history.replaceState({}, "", url.pathname + url.search);
-  resetChatUI();
+  if (resetThread) resetChatUI();
 }
 
 /* ============================
@@ -3289,8 +3403,8 @@ function hydrateProfileFormFromState() {
   if (nameEl) nameEl.value = user.name || "";
   if (aboutEl) aboutEl.value = user.about_me || "";
   if (styleEl) styleEl.value = user.response_style || "";
-  if (modelEl) modelEl.value = user.preferred_model || "";
-  if (policyEl) policyEl.value = user.routing_policy || "balanced";
+  selectValueIfValid(modelEl, user.preferred_model, "");
+  selectValueIfValid(policyEl, user.routing_policy, "balanced");
   renderVaultKeysList();
 }
 
@@ -3410,6 +3524,32 @@ async function streamSseFrames(res, onEvent) {
 
 async function refreshWorkspaceAfterAuthChange() {
   resetChatUI();
+  for (const statusId of [
+    "form-status",
+    "providers-status",
+    "metrics-status",
+    "models-status",
+    "agents-status",
+    "chat-status",
+    "dialog-keys-status",
+    "profile-dialog-status",
+  ]) {
+    setStatus(statusId, "");
+  }
+  for (const formId of ["custom-model-form", "agent-builder-form", "rag-doc-form", "memory-add-form", "analyze-form"]) {
+    document.getElementById(formId)?.reset();
+  }
+  const resultsEl = document.getElementById("results-content");
+  if (resultsEl) resultsEl.hidden = true;
+  const arenaEl = document.getElementById("arena-content");
+  if (arenaEl) arenaEl.hidden = true;
+  const resultsEmpty = document.getElementById("results-empty");
+  if (resultsEmpty) resultsEmpty.hidden = false;
+  const varsBox = document.getElementById("template-vars-box");
+  if (varsBox) {
+    varsBox.replaceChildren();
+    varsBox.hidden = true;
+  }
   await fetchAuthState();
   const hasVault = (authState.vault_keys || []).some((k) => k.configured);
   const hasByok = Object.values(BYOK_STORAGE_KEYS).some((cfg) => getByokValue(cfg.storage).trim());
@@ -3423,6 +3563,7 @@ async function refreshWorkspaceAfterAuthChange() {
     checkHealth(),
     loadProvidersStatus(),
     loadAgentsWorkspace(),
+    loadMetrics(),
   ]);
   applyAuthStateToUI();
 }
@@ -3437,6 +3578,7 @@ async function loadAgentsList() {
     const res = await fetch(`${API_BASE}/agents`, { headers: buildHeaders(false) });
     if (!res.ok) return;
     const agents = await res.json();
+    cachedAgents = Array.isArray(agents) ? agents : [];
 
     if (modeSel) {
       const prev = modeSel.value;
@@ -3504,11 +3646,23 @@ async function loadAgentsList() {
         delBtn.className = "btn-ghost btn-compact";
         delBtn.textContent = "Delete";
         delBtn.addEventListener("click", async () => {
-          await fetch(`${API_BASE}/agents/${encodeURIComponent(a.id)}`, {
-            method: "DELETE",
-            headers: buildHeaders(false),
-          });
-          await loadAgentsList();
+          delBtn.disabled = true;
+          try {
+            const delRes = await fetch(`${API_BASE}/agents/${encodeURIComponent(a.id)}`, {
+              method: "DELETE",
+              headers: buildHeaders(false),
+            });
+            if (!delRes.ok) {
+              const err = await delRes.json().catch(() => ({}));
+              throw new Error(err.detail || `HTTP ${delRes.status}`);
+            }
+            setStatus("agents-status", `Deleted agent '${a.name}'.`);
+            await loadAgentsList();
+          } catch (err) {
+            setStatus("agents-status", `Delete failed: ${err.message}`, true);
+          } finally {
+            delBtn.disabled = false;
+          }
         });
         actions.appendChild(delBtn);
       }
@@ -3551,11 +3705,23 @@ async function loadDocumentsList() {
       del.className = "btn-ghost btn-compact";
       del.textContent = "Delete";
       del.addEventListener("click", async () => {
-        await fetch(`${API_BASE}/agents/documents/${encodeURIComponent(d.id)}`, {
-          method: "DELETE",
-          headers: buildHeaders(false),
-        });
-        await loadDocumentsList();
+        del.disabled = true;
+        try {
+          const delRes = await fetch(`${API_BASE}/agents/documents/${encodeURIComponent(d.id)}`, {
+            method: "DELETE",
+            headers: buildHeaders(false),
+          });
+          if (!delRes.ok) {
+            const err = await delRes.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${delRes.status}`);
+          }
+          setStatus("agents-status", `Removed '${d.filename}' from Knowledge Base.`);
+          await loadDocumentsList();
+        } catch (err) {
+          setStatus("agents-status", `Delete failed: ${err.message}`, true);
+        } finally {
+          del.disabled = false;
+        }
       });
       top.append(name, meta, del);
       row.appendChild(top);
@@ -3596,11 +3762,23 @@ async function loadMemoriesList() {
       del.className = "btn-ghost btn-compact";
       del.textContent = "Remove";
       del.addEventListener("click", async () => {
-        await fetch(`${API_BASE}/agents/memories/${encodeURIComponent(m.id)}`, {
-          method: "DELETE",
-          headers: buildHeaders(false),
-        });
-        await loadMemoriesList();
+        del.disabled = true;
+        try {
+          const delRes = await fetch(`${API_BASE}/agents/memories/${encodeURIComponent(m.id)}`, {
+            method: "DELETE",
+            headers: buildHeaders(false),
+          });
+          if (!delRes.ok) {
+            const err = await delRes.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${delRes.status}`);
+          }
+          setStatus("agents-status", "Removed persistent agent memory.");
+          await loadMemoriesList();
+        } catch (err) {
+          setStatus("agents-status", `Remove failed: ${err.message}`, true);
+        } finally {
+          del.disabled = false;
+        }
       });
       top.append(cat, txt, del);
       row.appendChild(top);
@@ -3694,6 +3872,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("sessions-search")?.addEventListener("input", renderSessionsList);
 
   // Sidebar & Drawer bindings
+  document.getElementById("sidebar-open-btn")?.setAttribute("aria-expanded", String(!isMobileViewport()));
   document.getElementById("sidebar-collapse-btn")?.addEventListener("click", () => {
     if (isMobileViewport()) closeMobileDrawer(true);
     else toggleDesktopSidebar();
@@ -3866,21 +4045,34 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Hydrate BYOK fields & bindings (tab + quick dialog synced)
-  const applyRememberToggle = (checked) => {
+  const applyRememberToggle = (checked, sourceIdMap = null) => {
+    const draftValues = {};
+    for (const [provider, cfg] of Object.entries(BYOK_STORAGE_KEYS)) {
+      const primaryId = sourceIdMap ? sourceIdMap[provider] : cfg.inputId;
+      const primaryEl = document.getElementById(primaryId);
+      if (primaryEl) draftValues[provider] = primaryEl.value;
+    }
     if (checked) safeStorageSet(window.localStorage, REMEMBER_BYOK_KEY, "1");
     else safeStorageRemove(window.localStorage, REMEMBER_BYOK_KEY);
-    for (const [provider, cfg] of Object.entries(BYOK_STORAGE_KEYS)) {
-      const el = document.getElementById(cfg.inputId) || document.getElementById(DLG_BYOK_INPUTS[provider]);
-      if (el) setByokValue(cfg.storage, el.value.trim());
+    for (const [, cfg] of Object.entries(BYOK_STORAGE_KEYS)) {
+      const storedVal = getByokValue(cfg.storage).trim();
+      setByokValue(cfg.storage, storedVal);
     }
     syncByokInputsFromStorage();
+    for (const [provider, val] of Object.entries(draftValues)) {
+      const primaryId = sourceIdMap ? sourceIdMap[provider] : BYOK_STORAGE_KEYS[provider].inputId;
+      const primaryEl = document.getElementById(primaryId);
+      if (primaryEl && val && !primaryEl.value) {
+        primaryEl.value = val;
+      }
+    }
   };
 
   document.getElementById("byok-remember-toggle")?.addEventListener("change", (e) => {
-    applyRememberToggle(e.target.checked);
+    applyRememberToggle(e.target.checked, null);
   });
   document.getElementById("dlg-remember-toggle")?.addEventListener("change", (e) => {
-    applyRememberToggle(e.target.checked);
+    applyRememberToggle(e.target.checked, DLG_BYOK_INPUTS);
   });
 
   syncByokInputsFromStorage();
@@ -3970,7 +4162,12 @@ document.addEventListener("DOMContentLoaded", () => {
       if (mainEl) mainEl.value = "";
       if (dlgEl) dlgEl.value = "";
     }
-    setStatus(statusId, "All saved API keys cleared.");
+    setStatus(
+      statusId,
+      authState.authenticated
+        ? "Browser BYOK keys cleared (Cloud Key Vault keys remain managed under Persona & Vault)."
+        : "All saved browser API keys cleared.",
+    );
     await checkHealth();
     await loadProvidersStatus();
   };
@@ -4057,7 +4254,8 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   document.getElementById("new-session-btn").addEventListener("click", () => {
     activateTab(document.getElementById("tab-btn-chat"));
-    resetChatUI();
+    if (isSharedViewerMode) exitSharedViewerMode(true);
+    else resetChatUI();
     refreshSessionsList();
     chatInput.focus();
   });
@@ -4110,6 +4308,13 @@ document.addEventListener("DOMContentLoaded", () => {
       loadPrometheusPreview();
     }
   });
+  document.querySelector('a[href="/metrics"]')?.addEventListener("click", (e) => {
+    if (!getStoredApiKey().trim()) return;
+    e.preventDefault();
+    const details = document.getElementById("prom-preview-details");
+    if (details) details.open = true;
+    loadPrometheusPreview();
+  });
   document.getElementById("auto-refresh-toggle").addEventListener("change", (e) => {
     if (metricsRefreshTimer) {
       clearInterval(metricsRefreshTimer);
@@ -4147,19 +4352,23 @@ document.addEventListener("DOMContentLoaded", () => {
       synthesizer_model: document.getElementById("agent-synth-model")?.value || null,
       allowed_tools: checkedTools,
     };
-    const res = await fetch(`${API_BASE}/agents`, {
-      method: "POST",
-      headers: buildHeaders(true),
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setStatus("agents-status", data.detail || `HTTP ${res.status}`, true);
-      return;
+    try {
+      const res = await fetch(`${API_BASE}/agents`, {
+        method: "POST",
+        headers: buildHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatus("agents-status", data.detail || `HTTP ${res.status}`, true);
+        return;
+      }
+      e.target.reset();
+      setStatus("agents-status", `Custom agent '${data.name}' created.`);
+      await loadAgentsList();
+    } catch (err) {
+      setStatus("agents-status", `Create agent failed: ${err.message}`, true);
     }
-    e.target.reset();
-    setStatus("agents-status", `Custom agent '${data.name}' created.`);
-    await loadAgentsList();
   });
 
   document.getElementById("rag-file-picker")?.addEventListener("change", async (e) => {
@@ -4180,19 +4389,23 @@ document.addEventListener("DOMContentLoaded", () => {
       setStatus("agents-status", "Document name and content are required.", true);
       return;
     }
-    const res = await fetch(`${API_BASE}/agents/documents`, {
-      method: "POST",
-      headers: buildHeaders(true),
-      body: JSON.stringify({ filename, content }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setStatus("agents-status", data.detail || `HTTP ${res.status}`, true);
-      return;
+    try {
+      const res = await fetch(`${API_BASE}/agents/documents`, {
+        method: "POST",
+        headers: buildHeaders(true),
+        body: JSON.stringify({ filename, content }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatus("agents-status", data.detail || `HTTP ${res.status}`, true);
+        return;
+      }
+      e.target.reset();
+      setStatus("agents-status", `Indexed '${data.filename}' (${data.chunk_count} chunks) into your Knowledge Base.`);
+      await loadDocumentsList();
+    } catch (err) {
+      setStatus("agents-status", `Upload failed: ${err.message}`, true);
     }
-    e.target.reset();
-    setStatus("agents-status", `Indexed '${data.filename}' (${data.chunk_count} chunks) into your Knowledge Base.`);
-    await loadDocumentsList();
   });
 
   document.getElementById("memory-add-form")?.addEventListener("submit", async (e) => {
@@ -4203,19 +4416,25 @@ document.addEventListener("DOMContentLoaded", () => {
       setStatus("agents-status", "Memory text is required.", true);
       return;
     }
-    const res = await fetch(`${API_BASE}/agents/memories`, {
-      method: "POST",
-      headers: buildHeaders(true),
-      body: JSON.stringify({ category, content }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setStatus("agents-status", data.detail || `HTTP ${res.status}`, true);
-      return;
+    try {
+      const res = await fetch(`${API_BASE}/agents/memories`, {
+        method: "POST",
+        headers: buildHeaders(true),
+        body: JSON.stringify({ category, content }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatus("agents-status", data.detail || `HTTP ${res.status}`, true);
+        return;
+      }
+      e.target.reset();
+      const catEl = document.getElementById("memory-category-input");
+      if (catEl) catEl.value = category;
+      setStatus("agents-status", "Saved persistent agent memory.");
+      await loadMemoriesList();
+    } catch (err) {
+      setStatus("agents-status", `Save memory failed: ${err.message}`, true);
     }
-    document.getElementById("memory-content-input").value = "";
-    setStatus("agents-status", "Saved persistent agent memory.");
-    await loadMemoriesList();
   });
 
   // Bootstrap auth state + protected resources once health confirms whether API key is needed
@@ -4232,6 +4451,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (health?.auth_required && !getStoredApiKey().trim()) {
       setStatus("chat-status", "Enter X-API-Key in the top bar to authenticate.");
       setStatus("form-status", "Enter X-API-Key in the top bar to authenticate.");
+      if (shareTokenParam) {
+        await loadPublicSharedView(shareTokenParam);
+      }
       return;
     }
     const hasByok = Object.values(BYOK_STORAGE_KEYS).some((cfg) => getByokValue(cfg.storage).trim());

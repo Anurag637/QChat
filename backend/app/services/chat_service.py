@@ -3,7 +3,7 @@ import secrets
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, status
 from sqlalchemy import delete, func, select
@@ -212,12 +212,14 @@ class ChatService:
         )
 
     async def record_feedback(self, request_id: str, rating: str) -> Dict[str, str]:
-        row = (
+        rows = (
             await self.db.execute(select(InferenceLog).where(InferenceLog.request_id == request_id))
-        ).scalar_one_or_none()
-        if row is None or row.user_id != self.user_id:
+        ).scalars().all()
+        owned_rows = [r for r in rows if r.user_id == self.user_id]
+        if not owned_rows:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inference log not found for request_id.")
-        row.feedback = rating
+        for row in owned_rows:
+            row.feedback = rating
         await self.db.commit()
         return {"request_id": request_id, "feedback": rating}
 
@@ -266,6 +268,7 @@ class ChatService:
                     {candidate.provider: provider},
                     self.provider_keys,
                     force_refresh=True,
+                    owner_user_id=self.user_id,
                 )
             elif is_provider_wide_error(res.error):
                 skipped_providers.add(candidate.provider)
@@ -330,8 +333,19 @@ class ChatService:
             is_mock=result.is_mock,
         )
 
-    async def stream(self, request: ChatCompletionRequest, openai_format: bool = False) -> AsyncIterator[str]:
-        plan, msg_dicts, user_prompt_text, guardrail_flags = await self._prepare_execution(request)
+    async def prepare_stream(self, request: ChatCompletionRequest):
+        """Validate guardrails, budget, and routing plan before starting an SSE response."""
+        return await self._prepare_execution(request)
+
+    async def stream(
+        self,
+        request: ChatCompletionRequest,
+        openai_format: bool = False,
+        prepared: Optional[Tuple[Any, List[Dict[str, Any]], str, List[str]]] = None,
+    ) -> AsyncIterator[str]:
+        plan, msg_dicts, user_prompt_text, guardrail_flags = (
+            prepared if prepared is not None else await self._prepare_execution(request)
+        )
         primary = plan.selected_model
         candidates = select_execution_candidates(plan, request.preferred_model, self._live_providers())
 
@@ -396,6 +410,7 @@ class ChatService:
                             {candidate.provider: provider},
                             self.provider_keys,
                             force_refresh=True,
+                            owner_user_id=self.user_id,
                         )
                     elif is_provider_wide_error(chunk.error):
                         skipped_providers.add(candidate.provider)
@@ -607,7 +622,8 @@ class ChatService:
                     updated_at=now,
                 )
                 self.db.add(session_obj)
-                await self.db.flush()
+                await self.db.commit()
+                await self.db.refresh(session_obj)
 
         has_images = any(
             bool(att.get("data_url"))

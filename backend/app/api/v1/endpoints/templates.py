@@ -7,10 +7,11 @@ from backend.app.api.deps import get_optional_current_user
 from backend.app.core.security import require_api_key
 from backend.app.db.models import User
 from backend.app.db.session import get_db
+from backend.app.resilience.rate_limiter import enforce_rate_limit
 from backend.app.schemas.template import PromptTemplateCreateRequest, PromptTemplateResponse
 from backend.app.services.template_service import TemplateService
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(enforce_rate_limit)])
 
 
 @router.get("", response_model=List[PromptTemplateResponse])

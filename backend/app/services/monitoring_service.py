@@ -42,6 +42,7 @@ class MonitoringService:
                 failure_count=self.circuits.get(m.id).snapshot().failure_count,
             )
             for m in model_registry.list_models()
+            if m.is_visible_to(self.user_id)
         }
 
         summary_stmt = select(

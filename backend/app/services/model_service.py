@@ -3,6 +3,7 @@ from typing import List, Optional
 
 from fastapi import HTTPException, status
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.db.models import CustomModel
@@ -33,7 +34,9 @@ class CustomModelService:
         rows = (await db.execute(select(CustomModel).where(owner_filter))).scalars().all()
         db_ids = {row.id for row in rows}
         for existing in model_registry.list_models():
-            if existing.is_custom and existing.id not in db_ids:
+            # Only remove stale custom models belonging to this user's own tenant scope;
+            # never evict other authenticated users' models in shared worker memory.
+            if existing.is_custom and existing.owner_user_id == user_id and existing.id not in db_ids:
                 model_registry.unregister(existing.id)
         for row in rows:
             model_registry.register(
@@ -78,7 +81,27 @@ class CustomModelService:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
         existing_db = await self.db.get(CustomModel, canonical_id)
-        if existing_db is not None or model_registry.get(canonical_id) is not None:
+        existing_reg = model_registry.get(canonical_id)
+        if existing_db is not None:
+            if existing_db.user_id == self.user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Model '{canonical_id}' is already registered.",
+                )
+            if self.user_id:
+                canonical_id = f"{self.user_id}/{canonical_id}"
+                existing_db = await self.db.get(CustomModel, canonical_id)
+                if existing_db is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Model '{canonical_id}' is already registered.",
+                    )
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Model '{canonical_id}' is already registered.",
+                )
+        elif existing_reg is not None and not existing_reg.is_custom:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Model '{canonical_id}' is already registered.",
@@ -104,7 +127,14 @@ class CustomModelService:
             created_at=datetime.now(timezone.utc),
         )
         self.db.add(row)
-        await self.db.commit()
+        try:
+            await self.db.commit()
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Model '{canonical_id}' is already registered.",
+            ) from exc
 
         spec = ModelSpec(
             id=canonical_id,

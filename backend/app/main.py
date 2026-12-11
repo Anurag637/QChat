@@ -116,8 +116,19 @@ def create_app() -> FastAPI:
                 "frame-ancestors 'none'; "
                 "form-action 'self'"
             )
-        if request.url.path.startswith(("/api/v1/auth", "/api/v1/sessions")) and not request.url.path.startswith(
-            "/api/v1/sessions/public"
+        if (
+            request.url.path.startswith(
+                (
+                    "/api/v1/auth",
+                    "/api/v1/sessions",
+                    "/api/v1/agents",
+                    "/api/v1/monitoring",
+                    "/api/v1/models",
+                    "/api/v1/templates",
+                    "/metrics",
+                )
+            )
+            and not request.url.path.startswith("/api/v1/sessions/public")
         ):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
@@ -136,7 +147,7 @@ def create_app() -> FastAPI:
             CORSMiddleware,
             allow_origins=settings.CORS_ORIGINS,
             allow_credentials=allow_creds,
-            allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=[
                 "Content-Type",
                 "Authorization",

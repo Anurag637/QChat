@@ -97,8 +97,9 @@ async def run_agent(
     """Execute a multi-step ReAct, Deep Research, Debate, or Data Analysis agent run (JSON or SSE)."""
     orch = await _orchestrator(request, db, user)
     if payload.stream:
+        prepared = await orch.prepare_run(payload)
         return StreamingResponse(
-            orch.stream_run(payload),
+            orch.stream_run(payload, prepared=prepared),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -128,8 +129,9 @@ async def approve_agent_action(
     """Approve or decline a paused Human-in-the-Loop tool call and resume execution."""
     orch = await _orchestrator(request, db, user)
     if stream:
+        prepared = await orch.prepare_approval(run_id)
         return StreamingResponse(
-            orch.stream_approval(run_id, approved=payload.approved),
+            orch.stream_approval(run_id, approved=payload.approved, prepared=prepared),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
