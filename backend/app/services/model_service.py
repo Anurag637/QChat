@@ -1,3 +1,4 @@
+import hashlib
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -89,7 +90,11 @@ class CustomModelService:
                     detail=f"Model '{canonical_id}' is already registered.",
                 )
             if self.user_id:
-                canonical_id = f"{self.user_id}/{canonical_id}"
+                candidate_id = f"{self.user_id}/{canonical_id}"
+                if len(candidate_id) > 160:
+                    digest = hashlib.sha256(candidate_id.encode("utf-8")).hexdigest()[:12]
+                    candidate_id = f"{candidate_id[:147]}_{digest}"
+                canonical_id = candidate_id
                 existing_db = await self.db.get(CustomModel, canonical_id)
                 if existing_db is not None:
                     raise HTTPException(

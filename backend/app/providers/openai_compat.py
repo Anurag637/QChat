@@ -174,9 +174,12 @@ class OpenAICompatibleProvider:
             "max_tokens": max_tokens,
             "temperature": temperature,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
 
         accumulated_len = 0
+        final_prompt_tokens = prompt_tokens
+        final_completion_tokens = 0
         try:
             async with self._client.stream("POST", url, headers=headers, json=payload) as response:
                 if response.status_code >= 400:
@@ -201,6 +204,12 @@ class OpenAICompatibleProvider:
                         chunk_json = json.loads(raw_data)
                     except json.JSONDecodeError:
                         continue
+                    usage = chunk_json.get("usage")
+                    if isinstance(usage, dict):
+                        if usage.get("prompt_tokens"):
+                            final_prompt_tokens = int(usage["prompt_tokens"])
+                        if usage.get("completion_tokens"):
+                            final_completion_tokens = int(usage["completion_tokens"])
                     choices = chunk_json.get("choices") or []
                     if not choices:
                         continue
@@ -212,8 +221,8 @@ class OpenAICompatibleProvider:
                 yield StreamChunk(
                     done=True,
                     is_mock=False,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=max(1, accumulated_len // 4) if accumulated_len else 0,
+                    prompt_tokens=final_prompt_tokens,
+                    completion_tokens=final_completion_tokens or (max(1, accumulated_len // 4) if accumulated_len else 0),
                 )
         except Exception as exc:
             logger.error("%s stream error: %s", self.provider_name, exc)
@@ -255,9 +264,24 @@ class OpenAICompatibleProvider:
                 role = m.get("role") or "user"
                 tool_calls = m.get("tool_calls")
                 tool_call_id = m.get("tool_call_id")
-                text = (m.get("content") or "").strip()
+                raw_content = m.get("content")
+                if isinstance(raw_content, list):
+                    text_parts = [
+                        str(part.get("text") or "")
+                        for part in raw_content
+                        if isinstance(part, dict) and part.get("type") == "text"
+                    ]
+                    text = "\n".join(p for p in text_parts if p).strip()
+                    raw_image_parts = [
+                        part
+                        for part in raw_content
+                        if isinstance(part, dict) and part.get("type") == "image_url" and part.get("image_url")
+                    ]
+                else:
+                    text = str(raw_content or "").strip()
+                    raw_image_parts = []
                 atts = m.get("attachments") or []
-                if not text and not atts and not tool_calls:
+                if not text and not atts and not tool_calls and not raw_image_parts:
                     continue
 
                 if role == "tool" and tool_call_id:
@@ -265,7 +289,7 @@ class OpenAICompatibleProvider:
                         {
                             "role": "tool",
                             "tool_call_id": str(tool_call_id),
-                            "content": m.get("content") or "",
+                            "content": text,
                         }
                     )
                     continue
@@ -277,7 +301,7 @@ class OpenAICompatibleProvider:
                     continue
 
                 text_blocks: List[str] = [text] if text else []
-                image_parts: List[Dict[str, Any]] = []
+                image_parts: List[Dict[str, Any]] = list(raw_image_parts)
                 for att in atts:
                     if isinstance(att, dict):
                         name = att.get("name") or "file"

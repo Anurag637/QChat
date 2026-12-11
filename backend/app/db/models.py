@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import declarative_base, relationship
 
 Base = declarative_base()
@@ -81,6 +81,12 @@ class InferenceLog(Base):
     shadow_latency_ms = Column(Float, nullable=True)
     shadow_cost = Column(Float, nullable=True)
     feedback = Column(String(16), nullable=True)
+
+    __table_args__ = (
+        Index("ix_inference_logs_user_ts", "user_id", "timestamp"),
+        Index("ix_inference_logs_user_id_id", "user_id", "id"),
+        Index("ix_inference_logs_user_status_model", "user_id", "status", "selected_model"),
+    )
 
 
 class ChatSession(Base):

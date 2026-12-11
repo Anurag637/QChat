@@ -18,7 +18,7 @@ from backend.app.db.models import InferenceLog, User
 from backend.app.models.registry import ModelSpec, model_registry
 from backend.app.providers.base import ProviderResult
 from backend.app.providers.openai_compat import OpenAICompatibleProvider
-from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry
+from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry, is_client_auth_error
 from backend.app.routing.engine import (
     SmartRouter,
     is_provider_wide_error,
@@ -87,10 +87,17 @@ class RoutingService:
         allowed_live_ids = get_cached_live_model_ids(self.providers, self.provider_keys)
         persona_prefix = AuthService.build_persona_prefix(self.user)
         model_prompt = f"{persona_prefix}\n\n{effective_prompt}" if persona_prefix else effective_prompt
+        key_fp = (
+            hashlib.sha256(
+                "|".join(f"{k}:{v}" for k, v in sorted(self.provider_keys.items())).encode("utf-8")
+            ).hexdigest()[:12]
+            if self.provider_keys
+            else "default"
+        )
         user_scope = (
-            f"{self.user_id}:{hashlib.sha256(persona_prefix.encode('utf-8')).hexdigest()[:12]}"
+            f"{self.user_id}:{hashlib.sha256(persona_prefix.encode('utf-8')).hexdigest()[:12]}:{key_fp}"
             if self.user_id
-            else "guest"
+            else f"guest:{key_fp}"
         )
 
         live_providers = self._live_providers()
@@ -457,7 +464,7 @@ class RoutingService:
         )
         if result.status == "success":
             breaker.record_success()
-        else:
+        elif not is_client_auth_error(result.error):
             breaker.record_failure()
         return result
 

@@ -1,11 +1,11 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field
 
 
 class OpenAIChatMessage(BaseModel):
     role: str = Field(..., pattern="^(system|user|assistant|tool)$")
-    content: Optional[str] = Field(default=None, max_length=32000)
+    content: Optional[Union[str, List[Dict[str, Any]]]] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
     tool_call_id: Optional[str] = None
 

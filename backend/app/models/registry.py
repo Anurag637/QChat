@@ -29,8 +29,10 @@ class ModelSpec:
         """Check whether a model spec is visible/usable for the requesting user (or Guest when None)."""
         if self.is_custom and self.owner_user_id is not None and self.owner_user_id != user_id:
             return False
-        if self.allowed_user_ids is not None and (user_id is None or user_id not in self.allowed_user_ids):
-            return False
+        if self.allowed_user_ids is not None:
+            scope = user_id if user_id is not None else "__guest__"
+            if scope not in self.allowed_user_ids:
+                return False
         return True
 
 

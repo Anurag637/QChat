@@ -23,7 +23,17 @@ _PHONE_RE = re.compile(
     r")(?!\w)"
 )
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_API_SECRET_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,})\b")
+_API_SECRET_RE = re.compile(
+    r"\b(?:"
+    r"sk-[A-Za-z0-9_-]{12,}"
+    r"|gsk_[A-Za-z0-9_-]{12,}"
+    r"|hf_[A-Za-z0-9]{12,}"
+    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|ghp_[A-Za-z0-9]{20,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r")\b"
+)
 _CARD_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 
 _INJECTION_PATTERNS: Tuple[re.Pattern[str], ...] = (

@@ -18,7 +18,7 @@ from backend.app.db.session import get_session_factory
 from backend.app.models.registry import ModelSpec, model_registry
 from backend.app.providers.base import ProviderResult
 from backend.app.providers.openai_compat import OpenAICompatibleProvider
-from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry
+from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry, is_client_auth_error
 from backend.app.routing.engine import (
     SmartRouter,
     is_provider_wide_error,
@@ -39,6 +39,58 @@ from backend.app.services.auth_service import AuthService
 from backend.app.services.model_service import CustomModelService
 from backend.app.services.monitoring_service import MonitoringService
 from backend.app.services.provider_catalog import get_cached_live_model_ids, resolve_live_model_ids
+
+
+async def rebuild_session_history(
+    db: AsyncSession,
+    session_id: str,
+    prior_messages: List[Dict[str, Any]],
+    last_user_content: str,
+    now: datetime,
+) -> None:
+    """Replace session history while preserving existing model/cost/latency metadata on unchanged turns."""
+    existing_msgs = (
+        await db.execute(
+            select(ChatMessage).where(ChatMessage.session_id == session_id).order_by(ChatMessage.id.asc())
+        )
+    ).scalars().all()
+    meta_by_key: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for em in existing_msgs:
+        meta_by_key.setdefault((em.role, em.content), []).append(
+            {
+                "model_used": em.model_used,
+                "strategy_used": em.strategy_used,
+                "latency_ms": float(em.latency_ms or 0.0),
+                "cost_estimate": float(em.cost_estimate or 0.0),
+                "prompt_tokens": int(em.prompt_tokens or 0),
+                "completion_tokens": int(em.completion_tokens or 0),
+            }
+        )
+
+    await db.execute(delete(ChatMessage).where(ChatMessage.session_id == session_id))
+    non_system = [m for m in prior_messages if m.get("role") != "system"]
+    for idx, pm in enumerate(non_system):
+        role = str(pm.get("role") or "user")
+        is_last_user = idx == len(non_system) - 1 and role == "user"
+        content_text = last_user_content if is_last_user else str(pm.get("content", ""))
+        saved_meta = {}
+        queue = meta_by_key.get((role, content_text))
+        if queue:
+            saved_meta = queue.pop(0)
+        db.add(
+            ChatMessage(
+                session_id=session_id,
+                role=role,
+                content=content_text,
+                model_used=saved_meta.get("model_used"),
+                strategy_used=saved_meta.get("strategy_used"),
+                latency_ms=saved_meta.get("latency_ms", 0.0),
+                cost_estimate=saved_meta.get("cost_estimate", 0.0),
+                prompt_tokens=saved_meta.get("prompt_tokens", 0),
+                completion_tokens=saved_meta.get("completion_tokens", 0),
+                created_at=now,
+            )
+        )
 
 
 class ChatService:
@@ -262,7 +314,8 @@ class ChatService:
                 fallback_triggered = idx > 0
                 fallback_from = primary.id if fallback_triggered else None
                 break
-            breaker.record_failure()
+            if not is_client_auth_error(res.error):
+                breaker.record_failure()
             if "(404)" in (res.error or ""):
                 await resolve_live_model_ids(
                     {candidate.provider: provider},
@@ -276,6 +329,23 @@ class ChatService:
 
         if result is None or result.status != "success":
             err_msg = result.error if result else "No healthy provider available"
+            req_id = request_id_var.get()
+            if not req_id or req_id == "-":
+                req_id = generate_request_id()
+            await self._record_error_log(
+                db=self.db,
+                user_id=self.user_id,
+                request_id=req_id,
+                prompt=user_prompt_text,
+                model=executed,
+                plan=plan,
+                error_message=err_msg,
+                latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                prompt_tokens=result.prompt_tokens if result else plan.estimated_tokens,
+                guardrail_flags=guardrail_flags,
+                fallback_triggered=fallback_triggered,
+                fallback_from=fallback_from,
+            )
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=err_msg)
 
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
@@ -404,7 +474,8 @@ class ChatService:
                 if chunk.error:
                     error_msg = chunk.error
                     candidate_had_error = True
-                    breaker.record_failure()
+                    if not is_client_auth_error(chunk.error):
+                        breaker.record_failure()
                     if "(404)" in chunk.error:
                         await resolve_live_model_ids(
                             {candidate.provider: provider},
@@ -461,6 +532,22 @@ class ChatService:
 
         if error_msg or not completed_success:
             final_err = error_msg or "No healthy provider available."
+            factory = get_session_factory()
+            async with factory() as err_db:
+                await self._record_error_log(
+                    db=err_db,
+                    user_id=self.user_id,
+                    request_id=req_id,
+                    prompt=user_prompt_text,
+                    model=executed,
+                    plan=plan,
+                    error_message=final_err,
+                    latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                    prompt_tokens=prompt_tokens,
+                    guardrail_flags=guardrail_flags,
+                    fallback_triggered=fallback_triggered,
+                    fallback_from=fallback_from,
+                )
             if not chunks:
                 if not openai_format and not meta_sent:
                     yield _build_meta_sse(executed, plan.strategy_used)
@@ -706,12 +793,13 @@ class ChatService:
                     sess.title = user_prompt[:60] + ("..." if len(user_prompt) > 60 else "")
                 sess.updated_at = now
                 if replace_history and prior_messages is not None:
-                    await self.db.execute(delete(ChatMessage).where(ChatMessage.session_id == session_id))
-                    non_system = [m for m in prior_messages if m.get("role") != "system"]
-                    for idx, pm in enumerate(non_system):
-                        is_last_user = idx == len(non_system) - 1 and pm.get("role") == "user"
-                        content_text = user_prompt if is_last_user else str(pm.get("content", ""))
-                        self.db.add(ChatMessage(session_id=session_id, role=pm["role"], content=content_text, created_at=now))
+                    await rebuild_session_history(
+                        db=self.db,
+                        session_id=session_id,
+                        prior_messages=prior_messages,
+                        last_user_content=user_prompt,
+                        now=now,
+                    )
                 else:
                     self.db.add(ChatMessage(session_id=session_id, role="user", content=user_prompt, created_at=now))
                 self.db.add(
@@ -754,6 +842,48 @@ class ChatService:
             )
         )
         await self.db.commit()
+
+    @staticmethod
+    async def _record_error_log(
+        db: AsyncSession,
+        user_id: Optional[str],
+        request_id: str,
+        prompt: str,
+        model: ModelSpec,
+        plan: Any,
+        error_message: str,
+        latency_ms: float,
+        prompt_tokens: int,
+        guardrail_flags: List[str],
+        fallback_triggered: bool,
+        fallback_from: Optional[str],
+    ) -> None:
+        db.add(
+            InferenceLog(
+                request_id=request_id,
+                user_id=user_id,
+                prompt=prompt,
+                selected_model=model.id,
+                strategy_used=plan.strategy_used,
+                routing_policy=plan.routing_policy,
+                intent=plan.intent,
+                complexity=plan.complexity,
+                response_text="",
+                prompt_tokens=prompt_tokens,
+                completion_tokens=0,
+                latency_ms=latency_ms,
+                tokens_per_second=0.0,
+                cost_estimate=0.0,
+                status="error",
+                error_message=error_message,
+                cache_hit=False,
+                cache_type="miss",
+                guardrail_flags=",".join(guardrail_flags),
+                fallback_triggered=fallback_triggered,
+                fallback_from=fallback_from,
+            )
+        )
+        await db.commit()
 
     @staticmethod
     def _sse(event_name: str, payload: dict) -> str:

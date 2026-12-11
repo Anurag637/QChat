@@ -57,7 +57,9 @@ class MonitoringService:
             ).label("fallbacks"),
             func.coalesce(func.avg(InferenceLog.latency_ms), 0.0).label("avg_latency"),
             func.coalesce(func.avg(InferenceLog.tokens_per_second), 0.0).label("avg_tps"),
-            func.coalesce(func.sum(InferenceLog.cost_estimate), 0.0).label("total_cost"),
+            func.coalesce(
+                func.sum(InferenceLog.cost_estimate + func.coalesce(InferenceLog.shadow_cost, 0.0)), 0.0
+            ).label("total_cost"),
             func.coalesce(func.sum(case((InferenceLog.feedback == "up", 1), else_=0)), 0).label("fb_up"),
             func.coalesce(func.sum(case((InferenceLog.feedback == "down", 1), else_=0)), 0).label("fb_down"),
         ).where(owner_cond)

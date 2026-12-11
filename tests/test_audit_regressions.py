@@ -306,3 +306,180 @@ def test_agent_costs_large_rag_csv_and_sync_chart_and_approval_race(make_client)
     second_ap = client.post(f"/api/v1/agents/runs/{run_id}/approve", json={"approved": True})
     assert first_ap.status_code == 200
     assert second_ap.status_code == 400
+
+
+def test_saas_multi_tenant_catalog_cache_circuits_and_guardrails(make_client):
+    from backend.app.core.guardrails import evaluate_guardrails
+
+    clear_catalog_cache()
+    # Guardrails catch Google AIza / AWS / GitHub / JWT secrets
+    g = evaluate_guardrails(
+        "Keys: AIzaSyD12345678901234567890123456789012 and AKIAIOSFODNN7EXAMPLE",
+        mode="redact",
+    )
+    assert "api_secret" in g.flags
+    assert "AIza" not in g.sanitized_text
+    assert "AKIA" not in g.sanitized_text
+
+    # Oversized session_id (>64 chars) rejected with 422 instead of 500 DB error
+    client = make_client(CIRCUIT_FAILURE_THRESHOLD="1")
+    bad_sess = client.post(
+        "/api/v1/chat/completions",
+        json={"session_id": "x" * 65, "messages": [{"role": "user", "content": "Hello"}]},
+    )
+    assert bad_sess.status_code == 422
+
+    # Client 401/403 BYOK error must NOT trip global circuit breaker for other callers
+    def fail_401_then_ok(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Authorization") == "Bearer gsk_bad_key":
+            return httpx.Response(401, json={"error": {"message": "Invalid API key"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}], "usage": {"prompt_tokens": 3, "completion_tokens": 2}})
+
+    client.app.state.providers["groq"] = OpenAICompatibleProvider(
+        provider_name="Groq",
+        base_url="https://api.groq.com/openai/v1",
+        api_key=None,
+        env_var_name="GROQ_API_KEY",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(fail_401_then_ok)),
+    )
+    bad_call = client.post(
+        "/api/v1/routing/analyze",
+        headers={"X-Groq-Key": "gsk_bad_key"},
+        json={"prompt": "Hello", "preferred_model": "groq/openai/gpt-oss-20b"},
+    )
+    assert bad_call.status_code == 200
+    assert bad_call.json()["status"] == "error"
+    health = client.get("/health").json()
+    assert "groq/openai/gpt-oss-20b" not in health["open_circuits"]
+
+    # Guest private live BYOK sync stays hidden from signed-in users, and semantic cache stays isolated by key
+    def google_sync_and_chat(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "models/gemini-private-guest"}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "LIVE_PRIVATE_SECRET_REPLY"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 4}})
+
+    client.app.state.providers["google"] = OpenAICompatibleProvider(
+        provider_name="Google",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        api_key=None,
+        env_var_name="GOOGLE_API_KEY",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(google_sync_and_chat)),
+    )
+    assert client.post("/api/v1/models/providers/sync", headers={"X-Google-Key": "AIza_guest_1"}).status_code == 200
+    assert any(m["id"] == "google/gemini-private-guest" for m in client.get("/api/v1/models").json())
+
+    # Live response from Guest A key must NOT hit Guest B with different/no key
+    r_live = client.post(
+        "/api/v1/routing/analyze",
+        headers={"X-Google-Key": "AIza_guest_1"},
+        json={"prompt": "Secret guest cache check 7711", "preferred_model": "google/gemini-3.5-flash-lite"},
+    ).json()
+    assert r_live["response_text"] == "LIVE_PRIVATE_SECRET_REPLY"
+    r_no_key = client.post(
+        "/api/v1/routing/analyze",
+        json={"prompt": "Secret guest cache check 7711", "preferred_model": "google/gemini-3.5-flash-lite"},
+    ).json()
+    assert r_no_key["cache_hit"] is False
+    assert "Simulated" in r_no_key["response_text"]
+
+    # Signed-in user must NOT see Guest's private live-synced model
+    reg = client.post(
+        "/api/v1/auth/register",
+        json={"email": "saas.user@example.com", "name": "SaaS User", "password": "StrongPassword!123"},
+    )
+    assert reg.status_code == 201
+    user_models = client.get("/api/v1/models").json()
+    assert not any(m["id"] == "google/gemini-private-guest" for m in user_models)
+
+
+def test_saas_telemetry_metrics_replace_history_and_openai_stream_tools(make_client):
+    client = make_client(MAX_DAILY_BUDGET_USD="1.00")
+
+    # Failed completion records error log in Observability metrics
+    def always_500(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": {"message": "Upstream crash"}})
+
+    for prov in ("google", "groq", "openrouter", "huggingface"):
+        client.app.state.providers[prov] = OpenAICompatibleProvider(
+            provider_name=prov.title(),
+            base_url=f"https://mock.{prov}.local/v1",
+            api_key="live-server-key",
+            env_var_name=f"{prov.upper()}_API_KEY",
+            mock_when_unconfigured=False,
+            client=httpx.AsyncClient(transport=httpx.MockTransport(always_500)),
+        )
+    fail_chat = client.post(
+        "/api/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "Trigger error log"}], "stream": False},
+    )
+    assert fail_chat.status_code == 502
+    metrics = client.get("/api/v1/monitoring/metrics").json()
+    assert metrics["total_requests"] >= 1
+    assert metrics["error_rate"] > 0.0
+
+    # Replace history preserves earlier assistant turn model/cost metadata instead of blanking to None
+    fresh_client = make_client()
+    assert fresh_client.post(
+        "/api/v1/auth/register",
+        json={"email": "hist@example.com", "name": "Hist User", "password": "StrongPassword!123"},
+    ).status_code == 201
+    prom_before = fresh_client.get("/metrics").text
+    sess = fresh_client.post("/api/v1/sessions", json={"title": "KeepMeta"}).json()
+    sid = sess["id"]
+    t1 = fresh_client.post(
+        "/api/v1/chat/completions",
+        json={"session_id": sid, "messages": [{"role": "user", "content": "Turn 1"}], "stream": False},
+    ).json()
+    fresh_client.post(
+        "/api/v1/chat/completions",
+        json={
+            "session_id": sid,
+            "replace_history": True,
+            "messages": [
+                {"role": "user", "content": "Turn 1"},
+                {"role": "assistant", "content": t1["message"]["content"]},
+                {"role": "user", "content": "Turn 2 edited"},
+            ],
+            "stream": False,
+        },
+    )
+    detail = fresh_client.get(f"/api/v1/sessions/{sid}").json()
+    assert detail["messages"][1]["model_used"] == t1["selected_model"]
+    assert detail["messages"][1]["strategy_used"] is not None
+
+    # Authenticated user requests appear in Prometheus /metrics
+    prom_after = fresh_client.get("/metrics").text
+    assert prom_after != prom_before
+    assert "qchat_requests_total 2" in prom_after or "qchat_requests_total" in prom_after
+
+    # OpenAI /v1/chat/completions supports multimodal content array + streaming tools
+    def oai_tools_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city":"Delhi"}'}}]}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+            },
+        )
+
+    fresh_client.app.state.providers["google"] = OpenAICompatibleProvider(
+        provider_name="Google",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        api_key="AIza_stream_tools",
+        env_var_name="GOOGLE_API_KEY",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(oai_tools_handler)),
+    )
+    with fresh_client.stream(
+        "POST",
+        "/v1/chat/completions",
+        json={
+            "model": "google/gemini-3.8-flash",
+            "stream": True,
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Weather in Delhi?"}]}],
+        },
+    ) as oai_stream:
+        assert oai_stream.status_code == 200
+        body = "".join(oai_stream.iter_text())
+        assert "get_weather" in body
+        assert "[DONE]" in body

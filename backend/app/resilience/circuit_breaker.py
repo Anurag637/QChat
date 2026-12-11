@@ -100,13 +100,26 @@ class CircuitBreakerRegistry:
             )
         return self._breakers[model_id]
 
-    def all_states(self) -> Dict[str, CircuitSnapshot]:
-        return {mid: cb.snapshot() for mid, cb in self._breakers.items()}
-
     def reset(self, model_id: Optional[str] = None) -> None:
-        if model_id:
-            if model_id in self._breakers:
-                self._breakers[model_id].reset()
+        if model_id is not None:
+            breaker = self._breakers.get(model_id)
+            if breaker is not None:
+                breaker.reset()
             return
         for cb in self._breakers.values():
             cb.reset()
+
+    def all_states(self) -> Dict[str, CircuitSnapshot]:
+        return {mid: cb.snapshot() for mid, cb in self._breakers.items()}
+
+
+def is_client_auth_error(error: Optional[str]) -> bool:
+    """Return True when an error is a caller credential failure (401/403) rather than upstream outage."""
+    low = (error or "").lower()
+    return (
+        "(401)" in low
+        or "(403)" in low
+        or "invalid api key" in low
+        or "incorrect api key" in low
+        or "api key not valid" in low
+    )

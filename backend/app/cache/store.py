@@ -45,11 +45,12 @@ class InMemoryTTLStore:
 
 _cache_store: Optional[object] = None
 _cache_loop = None
+_last_redis_retry: float = 0.0
 
 
 async def init_cache():
     """Initialize Redis cache when REDIS_URL is configured and reachable; otherwise use InMemoryTTLStore."""
-    global _cache_store, _cache_loop
+    global _cache_store, _cache_loop, _last_redis_retry
     redis_url = (get_settings().REDIS_URL or "").strip()
     try:
         running = asyncio.get_running_loop()
@@ -57,6 +58,7 @@ async def init_cache():
         running = None
 
     if redis_url:
+        _last_redis_retry = time.monotonic()
         try:
             client = redis.from_url(redis_url, decode_responses=True)
             await client.ping()
@@ -93,6 +95,12 @@ async def get_cache():
         running = None
 
     if _cache_store is None:
+        return await init_cache()
+    if (
+        isinstance(_cache_store, InMemoryTTLStore)
+        and (get_settings().REDIS_URL or "").strip()
+        and (time.monotonic() - _last_redis_retry) >= 60.0
+    ):
         return await init_cache()
     if not isinstance(_cache_store, InMemoryTTLStore) and _cache_loop is not running:
         return await init_cache()

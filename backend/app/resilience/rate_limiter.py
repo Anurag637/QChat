@@ -72,6 +72,10 @@ class SlidingWindowRateLimiter:
                 )
 
             bucket.append(now)
+            if len(self._buckets) > 2048:
+                stale = [k for k, q in self._buckets.items() if k != identifier and (not q or q[-1] <= cutoff)]
+                for k in stale:
+                    del self._buckets[k]
             remaining = max(0, self.max_requests - len(bucket))
             oldest = bucket[0]
             reset = max(1, math.ceil((oldest + self.window_seconds) - now))

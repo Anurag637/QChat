@@ -13,7 +13,9 @@ async def get_daily_spend(db: AsyncSession, user_id: Optional[str] = None) -> fl
     """Return cumulative cost_estimate recorded since 00:00 UTC today (scoped per user)."""
     today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     owner_cond = InferenceLog.user_id == user_id if user_id else InferenceLog.user_id.is_(None)
-    stmt = select(func.coalesce(func.sum(InferenceLog.cost_estimate), 0.0)).where(
+    stmt = select(
+        func.coalesce(func.sum(InferenceLog.cost_estimate + func.coalesce(InferenceLog.shadow_cost, 0.0)), 0.0)
+    ).where(
         InferenceLog.timestamp >= today_start,
         owner_cond,
     )

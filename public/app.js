@@ -492,8 +492,21 @@ async function checkHealth() {
     if (demoBanner) demoBanner.hidden = !isMockOnly;
     if (apiKeyBar) apiKeyBar.hidden = !data.auth_required;
     if (cloudNotice) cloudNotice.hidden = !gatewayEnv.isServerless;
+    const localUrlInput = document.getElementById("local-url-input");
+    const scanLocalBtn = document.getElementById("scan-local-btn");
+    if (localUrlInput) localUrlInput.disabled = gatewayEnv.isServerless;
+    if (scanLocalBtn) {
+      scanLocalBtn.disabled = gatewayEnv.isServerless;
+      scanLocalBtn.title = gatewayEnv.isServerless ? "Localhost runners require running QChat locally." : "";
+    }
     if (localDetails && gatewayEnv.isServerless) {
       localDetails.open = false;
+    }
+    for (const selId of ["chat-policy", "routing-policy", "profile-routing-policy"]) {
+      const sel = document.getElementById(selId);
+      const opt = sel?.querySelector('option[value="local_first"]');
+      if (opt) opt.hidden = gatewayEnv.isServerless;
+      if (gatewayEnv.isServerless && sel && sel.value === "local_first") sel.value = "balanced";
     }
 
     return data;
@@ -559,6 +572,14 @@ async function populateModelSelects() {
   }
 }
 
+function updateDeleteTemplateBtn() {
+  const delBtn = document.getElementById("delete-template-btn");
+  const sel = document.getElementById("template-select");
+  if (!delBtn || !sel) return;
+  const found = cachedTemplates.find((t) => t.id === sel.value) || null;
+  delBtn.hidden = !(found && !found.is_builtin);
+}
+
 async function loadTemplates() {
   const select = document.getElementById("template-select");
   if (!select) return;
@@ -579,6 +600,7 @@ async function loadTemplates() {
       opt.textContent = `${t.name} (${t.category})`;
       select.appendChild(opt);
     }
+    updateDeleteTemplateBtn();
   } catch {
     // Non-fatal
   }
@@ -1042,13 +1064,18 @@ async function addAttachmentFiles(fileList) {
   const files = Array.from(fileList || []);
   if (files.length === 0) return;
 
+  const perFileLimit = gatewayEnv.isServerless ? 2.5 * 1024 * 1024 : MAX_FILE_BYTES;
   for (const file of files) {
     if (pendingAttachments.length >= MAX_ATTACHMENTS) {
       setStatus("chat-status", `Maximum ${MAX_ATTACHMENTS} attachments per message.`, true);
       break;
     }
-    if (file.size > MAX_FILE_BYTES) {
-      setStatus("chat-status", `${file.name} exceeds 3.5 MB attachment limit.`, true);
+    if (file.size > perFileLimit) {
+      setStatus(
+        "chat-status",
+        `${file.name} exceeds ${gatewayEnv.isServerless ? "2.5 MB cloud upload" : "3.5 MB attachment"} limit.`,
+        true,
+      );
       continue;
     }
 
@@ -1828,8 +1855,15 @@ async function runChatTurn(opts = {}) {
   let pushedUserTurn = false;
   let userBubbleRef = null;
   let assistantRef = null;
+  const hadSessionBeforeSend = Boolean(activeSessionId);
 
   try {
+    if (gatewayEnv.isServerless && msgAttachments.length > 0) {
+      const approxBytes = JSON.stringify(msgAttachments).length;
+      if (approxBytes > 3.6 * 1024 * 1024) {
+        throw new Error("Attachments exceed Vercel's 3.6 MB serverless payload budget. Remove or shrink a file.");
+      }
+    }
     const sessionId = await createSessionIfNeeded();
     if (!reuseLastUser) {
       const userTurnIdx = chatHistory.length;
@@ -2047,6 +2081,10 @@ async function runChatTurn(opts = {}) {
               setStatus("chat-status", "Awaiting your tool approval...");
               assistantRef.renderApprovalPrompt(parsed, async (ok, cardEl) => {
                 try {
+                  chatAbortController = new AbortController();
+                  sendBtn.disabled = true;
+                  sendBtn.hidden = true;
+                  stopBtn.hidden = false;
                   setStatus("chat-status", ok ? "Running approved tool..." : "Declining tool and continuing...");
                   const apRes = await fetch(
                     `${API_BASE}/agents/runs/${encodeURIComponent(parsed.run_id)}/approve?stream=true`,
@@ -2054,6 +2092,7 @@ async function runChatTurn(opts = {}) {
                       method: "POST",
                       headers: buildHeaders(true),
                       body: JSON.stringify({ approved: ok }),
+                      signal: chatAbortController.signal,
                     },
                   );
                   if (!apRes.ok) {
@@ -2064,10 +2103,19 @@ async function runChatTurn(opts = {}) {
                   await runAgentStream(apRes);
                   finalizeStreamedAgentTurn();
                 } catch (err) {
-                  cardEl.querySelectorAll("button").forEach((b) => {
-                    b.disabled = false;
-                  });
-                  setStatus("chat-status", `Approval failed: ${err.message}`, true);
+                  if (err.name === "AbortError") {
+                    setStatus("chat-status", "Approval execution stopped.");
+                  } else {
+                    cardEl.querySelectorAll("button").forEach((b) => {
+                      b.disabled = false;
+                    });
+                    setStatus("chat-status", `Approval failed: ${err.message}`, true);
+                  }
+                } finally {
+                  chatAbortController = null;
+                  sendBtn.disabled = false;
+                  sendBtn.hidden = false;
+                  stopBtn.hidden = true;
                 }
               });
             } else if (eventType === "delta") {
@@ -2256,6 +2304,16 @@ async function runChatTurn(opts = {}) {
         if (input.parentNode?.dataset) input.parentNode.dataset.replicatedValue = text;
         pendingAttachments = msgAttachments.map((a) => ({ ...a }));
         renderAttachmentsTray();
+      }
+      if (!hadSessionBeforeSend && activeSessionId && chatHistory.length === 0) {
+        const orphanId = activeSessionId;
+        activeSessionId = null;
+        deleteMirroredSession(orphanId);
+        updateShareButtons();
+        fetch(`${API_BASE}/sessions/${encodeURIComponent(orphanId)}`, {
+          method: "DELETE",
+          headers: buildHeaders(false),
+        }).catch(() => {});
       }
       setStatus("chat-status", `Chat failed: ${err.message}`, true);
     }
@@ -3523,7 +3581,6 @@ async function streamSseFrames(res, onEvent) {
 }
 
 async function refreshWorkspaceAfterAuthChange() {
-  resetChatUI();
   for (const statusId of [
     "form-status",
     "providers-status",
@@ -3551,13 +3608,15 @@ async function refreshWorkspaceAfterAuthChange() {
     varsBox.hidden = true;
   }
   await fetchAuthState();
+  await populateModelSelects();
+  resetChatUI();
   const hasVault = (authState.vault_keys || []).some((k) => k.configured);
   const hasByok = Object.values(BYOK_STORAGE_KEYS).some((cfg) => getByokValue(cfg.storage).trim());
   if (hasVault || hasByok) {
     await fetch(`${API_BASE}/models/providers/sync`, { method: "POST", headers: buildHeaders(false) }).catch(() => {});
+    await populateModelSelects();
   }
   await Promise.all([
-    populateModelSelects(),
     loadTemplates(),
     refreshSessionsList(),
     checkHealth(),
@@ -3836,9 +3895,18 @@ async function handleLogout() {
   } catch {
     /* Non-fatal */
   }
+  for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
+    safeStorageRemove(window.sessionStorage, cfg.storage);
+    safeStorageRemove(window.localStorage, cfg.storage);
+  }
+  safeStorageRemove(window.localStorage, REMEMBER_BYOK_KEY);
+  safeStorageRemove(window.sessionStorage, "qchat_api_key");
+  const apiKeyInputEl = document.getElementById("api-key-input");
+  if (apiKeyInputEl) apiKeyInputEl.value = "";
+  syncByokInputsFromStorage();
   document.getElementById("profile-dialog")?.close("logout");
   await refreshWorkspaceAfterAuthChange();
-  setStatus("chat-status", "Signed out (Guest Mode active).");
+  setStatus("chat-status", "Signed out (Guest Mode active; browser provider keys cleared).");
 }
 
 function syncByokInputsFromStorage() {
@@ -4038,8 +4106,11 @@ document.addEventListener("DOMContentLoaded", () => {
       safeStorageSet(window.sessionStorage, "qchat_api_key", apiKeyInput.value);
     });
     apiKeyInput.addEventListener("change", () => {
+      checkHealth();
       populateModelSelects();
       loadTemplates();
+      loadProvidersStatus();
+      loadAgentsWorkspace();
       refreshSessionsList();
     });
   }
@@ -4277,6 +4348,28 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("template-select").addEventListener("change", (e) => {
     const found = cachedTemplates.find((t) => t.id === e.target.value) || null;
     applyTemplateVariables(found);
+    updateDeleteTemplateBtn();
+  });
+  document.getElementById("delete-template-btn")?.addEventListener("click", async () => {
+    const sel = document.getElementById("template-select");
+    const tplId = sel?.value;
+    const found = cachedTemplates.find((t) => t.id === tplId && !t.is_builtin);
+    if (!found) return;
+    try {
+      const res = await fetch(`${API_BASE}/templates/${encodeURIComponent(tplId)}`, {
+        method: "DELETE",
+        headers: buildHeaders(false),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.detail || `HTTP ${res.status}`);
+      }
+      applyTemplateVariables(null);
+      await loadTemplates();
+      setStatus("form-status", `Deleted template "${found.name}".`);
+    } catch (err) {
+      setStatus("form-status", `Could not delete template: ${err.message}`, true);
+    }
   });
   document.getElementById("clear-btn").addEventListener("click", () => {
     promptInput.value = "";

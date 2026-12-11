@@ -200,7 +200,21 @@ class AuthService:
                 user.avatar_url = avatar_url
             user.last_login_at = now
 
-        await self.db.commit()
+        try:
+            await self.db.commit()
+        except IntegrityError:
+            await self.db.rollback()
+            existing = (
+                await self.db.execute(
+                    select(User).where((User.google_sub == google_sub) | (User.email == email))
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Account conflict during Google sign-in. Please retry.",
+                )
+            user = existing
         await self.db.refresh(user)
         return user, create_session_token(user.id, user.email, token_version=int(user.token_version or 0))
 

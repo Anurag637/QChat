@@ -1809,7 +1809,8 @@ button:disabled {
   align-items: stretch;
 }
 
-.key-input-row input {
+.key-input-row input,
+.key-input-row select {
   flex: 1;
   min-inline-size: 0;
 }

@@ -43,13 +43,17 @@ def _prepare_engine_args(url: str) -> tuple[str, dict]:
         if sqlite_path is not None:
             sqlite_path.parent.mkdir(parents=True, exist_ok=True)
     elif url.startswith("postgresql+asyncpg://"):
+        connect_args: dict = {}
         if is_serverless:
             kwargs["poolclass"] = NullPool
+            connect_args["statement_cache_size"] = 0
         parsed = urlparse(url)
         query = parse_qs(parsed.query)
         ssl_mode = (query.pop("sslmode", [""])[0] or "").lower()
         if ssl_mode in ("require", "verify-ca", "verify-full"):
-            kwargs["connect_args"] = {"ssl": "require"}
+            connect_args["ssl"] = "require"
+        if connect_args:
+            kwargs["connect_args"] = connect_args
         clean_query = urlencode(query, doseq=True)
         url = urlunparse(parsed._replace(query=clean_query))
 
@@ -88,6 +92,11 @@ def configure_database(database_url: Optional[str] = None) -> AsyncEngine:
     """Create or reconfigure the async SQLAlchemy engine and session maker."""
     global _engine, _session_factory, _configured_url, _schema_ready_url, _engine_loop_ref
     settings = get_settings()
+    if _engine is not None:
+        try:
+            _engine.sync_engine.dispose()
+        except Exception:
+            pass
     raw_url = database_url or settings.resolved_database_url
     final_url, extra_kwargs = _prepare_engine_args(raw_url)
     _engine = create_async_engine(final_url, echo=settings.DEBUG, future=True, **extra_kwargs)

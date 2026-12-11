@@ -38,7 +38,7 @@ class AgentDefinitionResponse(BaseModel):
 
 class AgentRunRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=16000)
-    session_id: Optional[str] = None
+    session_id: Optional[str] = Field(default=None, max_length=64)
     agent_id: Optional[str] = None
     mode: Optional[Literal["react", "research", "debate", "analyst"]] = None
     preferred_model: Optional[str] = None

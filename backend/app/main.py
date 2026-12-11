@@ -6,19 +6,22 @@ from pathlib import Path
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 
+from typing import Optional
+
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.api.deps import get_circuits
+from backend.app.api.deps import get_circuits, get_optional_current_user
 from backend.app.api.openai_routes import openai_router
 from backend.app.api.router import api_router
 from backend.app.cache.store import close_cache, init_cache
 from backend.app.core.config import get_settings
 from backend.app.core.logging import generate_request_id, request_id_var, setup_logging
 from backend.app.core.security import require_api_key
+from backend.app.db.models import User
 from backend.app.db.session import close_db, get_db, get_session_factory, init_db
 from backend.app.models.registry import model_registry
 from backend.app.providers.google import create_google_provider
@@ -28,11 +31,8 @@ from backend.app.providers.local import create_local_provider, discover_local_mo
 from backend.app.providers.openrouter import create_openrouter_provider
 from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry, CircuitState
 from backend.app.resilience.rate_limiter import SlidingWindowRateLimiter
-from backend.app.agents.service import AgentService
 from backend.app.services.model_service import CustomModelService
-from backend.app.services.monitoring_service import MonitoringService
 from backend.app.services.provider_catalog import clear_catalog_cache
-from backend.app.services.template_service import TemplateService
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +45,6 @@ async def lifespan(app: FastAPI):
     model_registry.reset_defaults()
     await init_db()
     async with get_session_factory()() as db:
-        await TemplateService.seed_defaults(db)
-        await AgentService.seed_defaults(db)
         await CustomModelService.load_from_db(db)
     await init_cache()
 
@@ -136,10 +134,12 @@ def create_app() -> FastAPI:
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):
         logger.exception("Unhandled error on %s", request.url.path)
-        return JSONResponse(
-            status_code=500,
-            content={"detail": f"Internal server error ({type(exc).__name__})."},
+        detail = (
+            "Internal server error."
+            if settings.APP_ENV.lower() == "production"
+            else f"Internal server error ({type(exc).__name__})."
         )
+        return JSONResponse(status_code=500, content={"detail": detail})
 
     if settings.CORS_ORIGINS:
         allow_creds = "*" not in settings.CORS_ORIGINS
@@ -197,8 +197,15 @@ def create_app() -> FastAPI:
         request: Request,
         db: AsyncSession = Depends(get_db),
         _: str | None = Depends(require_api_key),
+        user: Optional[User] = Depends(get_optional_current_user),
     ) -> Response:
-        content = await MonitoringService(db=db, circuits=get_circuits(request)).prometheus_metrics()
+        from backend.app.services.monitoring_service import MonitoringService
+
+        content = await MonitoringService(
+            db=db,
+            circuits=get_circuits(request),
+            user_id=user.id if user else None,
+        ).prometheus_metrics()
         return Response(content=content, media_type="text/plain; version=0.0.4; charset=utf-8")
 
     # Serve single public/ directory locally (on Vercel, CDN serves public/ directly)

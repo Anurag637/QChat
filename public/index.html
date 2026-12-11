@@ -346,9 +346,12 @@
               <div class="controls-row">
                 <div class="field field-wide">
                   <label for="template-select">Prompt Template</label>
-                  <select id="template-select" name="template_id" class="model-select">
-                    <option value="">Custom Prompt</option>
-                  </select>
+                  <div class="key-input-row">
+                    <select id="template-select" name="template_id" class="model-select">
+                      <option value="">Custom Prompt</option>
+                    </select>
+                    <button type="button" id="delete-template-btn" class="btn-ghost btn-compact" hidden>Delete</button>
+                  </div>
                 </div>
 
                 <div class="field">

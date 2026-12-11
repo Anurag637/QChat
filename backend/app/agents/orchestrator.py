@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 from fastapi import HTTPException, status
-from sqlalchemy import delete, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -32,7 +32,8 @@ from backend.app.db.models import (
 from backend.app.models.registry import ModelSpec, model_registry
 from backend.app.providers.base import ProviderResult, ToolCall
 from backend.app.providers.openai_compat import OpenAICompatibleProvider
-from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry
+from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry, is_client_auth_error
+from backend.app.services.chat_service import rebuild_session_history
 from backend.app.routing.engine import SmartRouter, select_execution_candidates
 from backend.app.schemas.agent import AgentRunRequest, AgentRunResponse
 from backend.app.services.auth_service import AuthService
@@ -251,7 +252,7 @@ class AgentOrchestrator:
             if existing is None or existing.user_id != self.user_id:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent run not found.")
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Agent run is not awaiting approval.")
-        await self.db.commit()
+        await self.db.flush()
 
         stmt = select(AgentRun).options(selectinload(AgentRun.steps)).where(AgentRun.id == run_id)
         run_row = (await self.db.execute(stmt)).scalar_one()
@@ -398,9 +399,16 @@ class AgentOrchestrator:
                 prior_messages=request.prior_messages,
             ):
                 yield ev
-        except HTTPException:
+        except HTTPException as exc:
             run_row.status = "failed"
             await self.db.commit()
+            yield ("error", {"run_id": run_id, "error": exc.detail})
+        except (asyncio.CancelledError, GeneratorExit):
+            run_row.status = "cancelled"
+            try:
+                await self.db.commit()
+            except Exception:
+                pass
             raise
         except Exception as exc:
             run_row.status = "failed"
@@ -511,9 +519,16 @@ class AgentOrchestrator:
                 start_step_idx=next_idx + 1,
             ):
                 yield ev
-        except HTTPException:
+        except HTTPException as exc:
             run_row.status = "failed"
             await self.db.commit()
+            yield ("error", {"run_id": run_row.id, "error": exc.detail})
+        except (asyncio.CancelledError, GeneratorExit):
+            run_row.status = "cancelled"
+            try:
+                await self.db.commit()
+            except Exception:
+                pass
             raise
         except Exception as exc:
             run_row.status = "failed"
@@ -1244,7 +1259,7 @@ class AgentOrchestrator:
             base_url_override=spec.base_url,
             tools=tools,
         )
-        if res.status != "success" and tools and res.error and "(400)" in res.error:
+        if res.status != "success" and tools and res.error and ("(400)" in res.error or "(422)" in res.error):
             # Automatic ReAct JSON fallback when a model/provider rejects OpenAI `tools` payload
             react_msgs = list(messages)
             react_hint = (
@@ -1290,7 +1305,8 @@ class AgentOrchestrator:
         if res.status == "success":
             breaker.record_success()
         else:
-            breaker.record_failure()
+            if not is_client_auth_error(res.error):
+                breaker.record_failure()
             if "(404)" in (res.error or ""):
                 await resolve_live_model_ids(
                     {spec.provider: provider},
@@ -1349,12 +1365,13 @@ class AgentOrchestrator:
                     sess.title = run_row.prompt[:60] + ("..." if len(run_row.prompt) > 60 else "")
                 sess.updated_at = now
                 if replace_history and prior_messages is not None:
-                    await self.db.execute(delete(ChatMessage).where(ChatMessage.session_id == sess.id))
-                    non_system = [m for m in prior_messages if m.get("role") != "system"]
-                    for idx, pm in enumerate(non_system):
-                        is_last_user = idx == len(non_system) - 1 and pm.get("role") == "user"
-                        content_text = run_row.prompt if is_last_user else str(pm.get("content", ""))
-                        self.db.add(ChatMessage(session_id=sess.id, role=pm["role"], content=content_text, created_at=now))
+                    await rebuild_session_history(
+                        db=self.db,
+                        session_id=sess.id,
+                        prior_messages=prior_messages,
+                        last_user_content=run_row.prompt,
+                        now=now,
+                    )
                 else:
                     self.db.add(ChatMessage(session_id=sess.id, role="user", content=run_row.prompt, created_at=now))
                 self.db.add(

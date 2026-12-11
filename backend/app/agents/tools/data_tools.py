@@ -113,10 +113,15 @@ class CsvAnalyzeTool(AgentTool):
         raw_csv = ctx.inline_csv_text
 
         if not raw_csv:
-            stmt = select(UserDocument).where(UserDocument.user_id == ctx.user_id).order_by(UserDocument.created_at.desc())
+            stmt = (
+                select(UserDocument)
+                .where(UserDocument.user_id == ctx.user_id, UserDocument.filename.ilike("%.csv"))
+                .order_by(UserDocument.created_at.desc())
+                .limit(10)
+            )
             docs = (await ctx.db.execute(stmt)).scalars().all()
             chosen = next(
-                (d for d in docs if d.filename.lower().endswith(".csv") and (not hint or hint in d.filename.lower())),
+                (d for d in docs if not hint or hint in d.filename.lower()),
                 None,
             )
             if chosen:

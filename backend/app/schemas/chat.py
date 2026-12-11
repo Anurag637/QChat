@@ -33,7 +33,7 @@ class ChatMessagePayload(BaseModel):
 
 class ChatCompletionRequest(BaseModel):
     messages: List[ChatMessagePayload] = Field(..., min_length=1, max_length=100)
-    session_id: Optional[str] = None
+    session_id: Optional[str] = Field(default=None, max_length=64)
     preferred_model: Optional[str] = None
     routing_policy: Optional[str] = Field(default=None)
     max_tokens: int = Field(default=1024, ge=16, le=8192)

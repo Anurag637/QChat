@@ -70,7 +70,7 @@ async def _fetch_provider_allowed_ids(
     effective_key = (key_override or provider_obj.api_key or "").strip()
     if not effective_key:
         return None
-    is_user_private_key = bool(owner_user_id and key_override and key_override.strip() != (provider_obj.api_key or "").strip())
+    is_user_private_key = bool(key_override and key_override.strip() != (provider_obj.api_key or "").strip())
 
     key_hash = hashlib.sha256(effective_key.encode("utf-8")).hexdigest()[:12]
     cache_key = (provider_name, key_hash)
@@ -95,7 +95,7 @@ async def _fetch_provider_allowed_ids(
     register_limit = 20 if provider_name in {"google", "groq"} else (6 if matched_existing == 0 else 0)
     if register_limit > 0:
         added = 0
-        scoped_users = frozenset({owner_user_id}) if (is_user_private_key and owner_user_id) else None
+        scoped_users = frozenset({owner_user_id or "__guest__"}) if is_user_private_key else None
         for canon, item in canonical_pairs:
             existing_spec = model_registry.get(canon)
             if existing_spec is None:
