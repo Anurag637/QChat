@@ -28,6 +28,7 @@ let chatAbortController = null;
 let codeBlockCounter = 0;
 let metricsRefreshTimer = null;
 let gatewayEnv = { isServerless: false, databaseEphemeral: false };
+let lastCompositionEndAt = null;
 
 function clearElement(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
@@ -102,7 +103,7 @@ function buildHeaders(includeJson = false) {
 }
 
 /* ============================
- * COLOR SCHEME TOGGLE (Two-State Rule)
+ * COLOR SCHEME TOGGLE
  * ============================ */
 const systemSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
 
@@ -140,7 +141,59 @@ window.addEventListener("storage", (e) => {
 });
 
 /* ============================
- * CLIENT SESSION MIRROR (Serverless Resilience)
+ * SIDEBAR & MOBILE DRAWER
+ * ============================ */
+const mobileQuery = window.matchMedia("(max-width: 900px)");
+
+function isMobileViewport() {
+  return mobileQuery.matches;
+}
+
+function openMobileDrawer() {
+  const main = document.getElementById("main-workspace");
+  const backdrop = document.getElementById("drawer-backdrop");
+  const openBtn = document.getElementById("sidebar-open-btn");
+  const sidebar = document.getElementById("app-sidebar");
+
+  document.body.classList.add("drawer-open");
+  if (backdrop) backdrop.hidden = false;
+  if (main) main.inert = true;
+  if (sidebar) sidebar.setAttribute("role", "dialog");
+  if (sidebar) sidebar.setAttribute("aria-modal", "true");
+  openBtn?.setAttribute("aria-expanded", "true");
+  document.getElementById("new-session-btn")?.focus();
+}
+
+function closeMobileDrawer(restoreFocus = false) {
+  const main = document.getElementById("main-workspace");
+  const backdrop = document.getElementById("drawer-backdrop");
+  const openBtn = document.getElementById("sidebar-open-btn");
+  const sidebar = document.getElementById("app-sidebar");
+
+  document.body.classList.remove("drawer-open");
+  if (backdrop) backdrop.hidden = true;
+  if (main) main.inert = false;
+  sidebar?.removeAttribute("role");
+  sidebar?.removeAttribute("aria-modal");
+  openBtn?.setAttribute("aria-expanded", "false");
+  if (restoreFocus) openBtn?.focus();
+}
+
+function toggleDesktopSidebar() {
+  const collapsed = document.body.classList.toggle("sidebar-collapsed");
+  document.getElementById("sidebar-collapse-btn")?.setAttribute("aria-expanded", String(!collapsed));
+  document.getElementById("sidebar-open-btn")?.setAttribute("aria-expanded", String(!collapsed));
+  if (collapsed) {
+    document.getElementById("sidebar-open-btn")?.focus();
+  }
+}
+
+mobileQuery.addEventListener("change", (e) => {
+  if (!e.matches) closeMobileDrawer(false);
+});
+
+/* ============================
+ * CLIENT SESSION MIRROR
  * ============================ */
 function readMirroredSessions() {
   try {
@@ -275,7 +328,7 @@ if (!("CommandEvent" in window)) {
 }
 
 /* ============================
- * TAB WORKSPACE
+ * WORKSPACE VIEW NAVIGATION
  * ============================ */
 const tabButtons = Array.from(document.querySelectorAll('[role="tab"]'));
 const tabPanels = new Map([
@@ -291,8 +344,6 @@ function activateTab(selectedBtn) {
   for (const btn of tabButtons) {
     const isSelected = btn === selectedBtn;
     btn.setAttribute("aria-selected", String(isSelected));
-    btn.toggleAttribute("focusgroupstart", isSelected);
-
     const panel = tabPanels.get(btn.id);
     if (panel) {
       panel.hidden = !isSelected;
@@ -300,7 +351,8 @@ function activateTab(selectedBtn) {
       else panel.removeAttribute("tabindex");
     }
   }
-  selectedBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+
+  if (isMobileViewport()) closeMobileDrawer(false);
 
   if (selectedBtn.id === "tab-btn-providers") loadProvidersStatus();
   else if (selectedBtn.id === "tab-btn-metrics") loadMetrics();
@@ -310,10 +362,9 @@ function activateTab(selectedBtn) {
 tabButtons.forEach((btn, idx) => {
   btn.addEventListener("click", () => activateTab(btn));
   btn.addEventListener("keydown", (e) => {
-    if (Object.hasOwn(HTMLElement.prototype, "focusGroup")) return;
     let targetIdx = null;
-    if (e.key === "ArrowRight") targetIdx = (idx + 1) % tabButtons.length;
-    else if (e.key === "ArrowLeft") targetIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") targetIdx = (idx + 1) % tabButtons.length;
+    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") targetIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
     else if (e.key === "Home") targetIdx = 0;
     else if (e.key === "End") targetIdx = tabButtons.length - 1;
     if (targetIdx !== null) {
@@ -334,12 +385,13 @@ async function checkHealth() {
   const demoBanner = document.getElementById("chat-demo-banner");
   const cloudNotice = document.getElementById("cloud-local-notice");
   const localDetails = document.getElementById("local-scanner-details");
+  const keysHint = document.getElementById("sidebar-keys-hint");
 
   try {
     const res = await fetch(`${API_ROOT}/health`);
     if (!res.ok) {
-      statusEl.textContent = "Gateway degraded";
-      dot.className = "status-dot error";
+      if (statusEl) statusEl.textContent = "Gateway degraded";
+      if (dot) dot.className = "status-dot error";
       return { auth_required: false };
     }
     const data = await res.json();
@@ -354,10 +406,14 @@ async function checkHealth() {
     const live = Array.from(new Set([...(data.live_providers || []), ...byokLive]));
     const openCircuits = (data.open_circuits || []).length;
 
-    let label = live.length > 0 ? `Live: ${live.join(", ")}` : "Demo Mode (Mock)";
-    if (openCircuits > 0) label += ` · ${openCircuits} open`;
-    statusEl.textContent = label;
-    dot.className = openCircuits > 0 ? "status-dot" : "status-dot healthy";
+    const label = live.length > 0 ? `Live: ${live.join(", ")}` : "Demo Mode (Mock)";
+    if (statusEl) {
+      statusEl.textContent = openCircuits > 0 ? `${label} · ${openCircuits} open` : label;
+    }
+    if (dot) dot.className = openCircuits > 0 ? "status-dot" : "status-dot healthy";
+    if (keysHint) {
+      keysHint.textContent = live.length > 0 ? `${live.length} active provider(s)` : "Connect providers (Demo)";
+    }
 
     const isMockOnly = live.length === 0;
     if (demoBtn) demoBtn.hidden = !isMockOnly;
@@ -370,8 +426,8 @@ async function checkHealth() {
 
     return data;
   } catch {
-    statusEl.textContent = "Gateway unreachable";
-    dot.className = "status-dot error";
+    if (statusEl) statusEl.textContent = "Gateway unreachable";
+    if (dot) dot.className = "status-dot error";
     return { auth_required: false };
   }
 }
@@ -404,7 +460,7 @@ async function populateModelSelects() {
       for (const m of models) {
         const opt = document.createElement("option");
         opt.value = m.id;
-        opt.textContent = `${m.display_name} (${m.provider} · ${m.tier})`;
+        opt.textContent = `${m.display_name} (${m.provider})`;
         sel.appendChild(opt);
       }
       if (prevVal && models.some((m) => m.id === prevVal)) sel.value = prevVal;
@@ -497,12 +553,12 @@ function applyTemplateVariables(template) {
 }
 
 /* ============================
- * SAFE MESSAGE CONTENT RENDERER
+ * SAFE RICH MARKDOWN DOM RENDERER
  * ============================ */
 function createCopyIconSvg() {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("width", "16");
-  svg.setAttribute("height", "16");
+  svg.setAttribute("width", "15");
+  svg.setAttribute("height", "15");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("fill", "none");
   svg.setAttribute("stroke", "currentColor");
@@ -523,22 +579,138 @@ function createCopyIconSvg() {
   return svg;
 }
 
+function appendInlineNodes(target, lineText) {
+  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenRegex.exec(lineText)) !== null) {
+    if (match.index > lastIndex) {
+      target.appendChild(document.createTextNode(lineText.slice(lastIndex, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`") && token.length > 2) {
+      const code = document.createElement("code");
+      code.className = "inline-code";
+      code.textContent = token.slice(1, -1);
+      target.appendChild(code);
+    } else if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
+      const strong = document.createElement("strong");
+      strong.textContent = token.slice(2, -2);
+      target.appendChild(strong);
+    } else {
+      target.appendChild(document.createTextNode(token));
+    }
+    lastIndex = match.index + token.length;
+  }
+  if (lastIndex < lineText.length) {
+    target.appendChild(document.createTextNode(lineText.slice(lastIndex)));
+  }
+}
+
+function appendProseBlock(container, proseText) {
+  const lines = proseText.split(/\r?\n/);
+  let listEl = null;
+  let listType = null;
+  let paraBuffer = [];
+
+  const flushPara = () => {
+    if (paraBuffer.length === 0) return;
+    const p = document.createElement("p");
+    paraBuffer.forEach((line, idx) => {
+      if (idx > 0) p.appendChild(document.createElement("br"));
+      appendInlineNodes(p, line);
+    });
+    container.appendChild(p);
+    paraBuffer = [];
+  };
+
+  const flushList = () => {
+    if (listEl) {
+      container.appendChild(listEl);
+      listEl = null;
+      listType = null;
+    }
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushPara();
+      flushList();
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    if (headingMatch) {
+      flushPara();
+      flushList();
+      const level = Math.min(3, headingMatch[1].length);
+      const h = document.createElement(`h${level === 1 ? 2 : 3}`);
+      appendInlineNodes(h, headingMatch[2]);
+      container.appendChild(h);
+      continue;
+    }
+
+    const bulletMatch = trimmed.match(/^[-*]\s+(.+)$/);
+    if (bulletMatch) {
+      flushPara();
+      if (listType !== "ul") {
+        flushList();
+        listEl = document.createElement("ul");
+        listType = "ul";
+      }
+      const li = document.createElement("li");
+      appendInlineNodes(li, bulletMatch[1]);
+      listEl.appendChild(li);
+      continue;
+    }
+
+    const numMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+    if (numMatch) {
+      flushPara();
+      if (listType !== "ol") {
+        flushList();
+        listEl = document.createElement("ol");
+        listType = "ol";
+      }
+      const li = document.createElement("li");
+      appendInlineNodes(li, numMatch[1]);
+      listEl.appendChild(li);
+      continue;
+    }
+
+    flushList();
+    paraBuffer.push(trimmed);
+  }
+
+  flushPara();
+  flushList();
+}
+
 function renderMessageContent(container, text) {
   clearElement(container);
-  const parts = String(text || "").split(/```([^\n]*)\n([\s\S]*?)```/g);
+  const raw = String(text || "");
+  if (!raw.trim()) return;
+
+  const parts = raw.split(/```([^\n]*)\n([\s\S]*?)```/g);
   for (let i = 0; i < parts.length; i += 3) {
     const prose = parts[i];
     if (prose && prose.trim()) {
-      const p = document.createElement("p");
-      p.textContent = prose.trim();
-      container.appendChild(p);
+      appendProseBlock(container, prose);
     }
     if (i + 2 < parts.length) {
+      const lang = (parts[i + 1] || "").trim() || "code";
       const codeContent = parts[i + 2];
       const codeId = `code-block-${++codeBlockCounter}`;
 
       const copyable = document.createElement("div");
       copyable.className = "copyable";
+
+      const langBar = document.createElement("div");
+      langBar.className = "code-lang-bar mono";
+
+      const langSpan = document.createElement("span");
+      langSpan.textContent = lang;
 
       const copyWrap = document.createElement("span");
       copyWrap.className = "copy";
@@ -548,7 +720,7 @@ function renderMessageContent(container, text) {
       btn.className = "copy-button";
       btn.setAttribute("command", "--copy");
       btn.setAttribute("commandfor", codeId);
-      btn.setAttribute("aria-label", "Copy code block");
+      btn.setAttribute("aria-label", `Copy ${lang} block`);
       btn.appendChild(createCopyIconSvg());
 
       const tip = document.createElement("span");
@@ -556,6 +728,7 @@ function renderMessageContent(container, text) {
       tip.setAttribute("role", "status");
 
       copyWrap.append(btn, tip);
+      langBar.append(langSpan, copyWrap);
 
       const pre = document.createElement("pre");
       pre.setAttribute("tabindex", "0");
@@ -564,7 +737,7 @@ function renderMessageContent(container, text) {
       code.textContent = codeContent.replace(/\n$/, "");
       pre.appendChild(code);
 
-      copyable.append(copyWrap, pre);
+      copyable.append(langBar, pre);
       container.appendChild(copyable);
     }
   }
@@ -582,7 +755,7 @@ function clearChatBubbles() {
   if (empty) empty.hidden = false;
 }
 
-function appendChatBubble(role, content, metaText = "") {
+function appendChatBubble(role, content, metaSummary = "", traceDetail = "", triggerPrompt = "") {
   const thread = document.getElementById("chat-thread");
   const empty = document.getElementById("chat-empty");
   if (empty) empty.hidden = true;
@@ -590,26 +763,91 @@ function appendChatBubble(role, content, metaText = "") {
   const bubble = document.createElement("article");
   bubble.className = `chat-msg ${role}`;
 
-  const header = document.createElement("div");
-  header.className = "chat-msg-header";
+  if (role === "user") {
+    const pill = document.createElement("div");
+    pill.className = "user-bubble";
+    pill.textContent = content;
+    bubble.appendChild(pill);
+    thread.appendChild(bubble);
+    thread.scrollTop = thread.scrollHeight;
+    return { bubble };
+  }
 
-  const roleLabel = document.createElement("strong");
-  roleLabel.textContent = role === "user" ? "You" : "Assistant";
+  const head = document.createElement("div");
+  head.className = "assistant-head";
 
-  const metaEl = document.createElement("span");
-  metaEl.className = "mono num";
-  metaEl.textContent = metaText;
+  const orb = document.createElement("img");
+  orb.src = "favicon.svg";
+  orb.width = 22;
+  orb.height = 22;
+  orb.alt = "";
+  orb.setAttribute("aria-hidden", "true");
+  orb.className = "assistant-orb";
 
-  header.append(roleLabel, metaEl);
+  const trace = document.createElement("details");
+  trace.className = "trace-chip";
 
-  const body = document.createElement("div");
-  body.className = "chat-msg-body";
-  renderMessageContent(body, content);
+  const traceSummary = document.createElement("summary");
+  traceSummary.className = "mono num";
+  traceSummary.textContent = metaSummary || "Routing...";
 
-  bubble.append(header, body);
+  const traceBody = document.createElement("div");
+  traceBody.className = "trace-meta-grid mono";
+  traceBody.textContent = traceDetail || "Waiting for model metadata...";
+
+  trace.append(traceSummary, traceBody);
+  head.append(orb, trace);
+
+  const prose = document.createElement("div");
+  prose.className = "assistant-prose";
+  const replyId = `assistant-msg-${++codeBlockCounter}`;
+  prose.id = replyId;
+
+  if (content) {
+    renderMessageContent(prose, content);
+  } else {
+    const typing = document.createElement("span");
+    typing.className = "typing-dots";
+    typing.textContent = "Routing & generating response...";
+    prose.appendChild(typing);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "msg-actions-row";
+
+  const copyWrap = document.createElement("span");
+  copyWrap.className = "copy";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "msg-action-btn";
+  copyBtn.setAttribute("command", "--copy");
+  copyBtn.setAttribute("commandfor", replyId);
+  copyBtn.textContent = "Copy";
+
+  const tip = document.createElement("span");
+  tip.className = "tip";
+  tip.setAttribute("role", "status");
+  copyWrap.append(copyBtn, tip);
+  actions.appendChild(copyWrap);
+
+  if (triggerPrompt) {
+    const arenaCompareBtn = document.createElement("button");
+    arenaCompareBtn.type = "button";
+    arenaCompareBtn.className = "msg-action-btn";
+    arenaCompareBtn.textContent = "Compare in Arena";
+    arenaCompareBtn.addEventListener("click", () => {
+      document.getElementById("prompt-input").value = triggerPrompt;
+      activateTab(document.getElementById("tab-btn-lab"));
+      handleArenaRun();
+    });
+    actions.appendChild(arenaCompareBtn);
+  }
+
+  bubble.append(head, prose, actions);
   thread.appendChild(bubble);
   thread.scrollTop = thread.scrollHeight;
-  return { bubble, body, metaEl };
+  return { bubble, prose, traceSummary, traceBody };
 }
 
 async function refreshSessionsList() {
@@ -729,14 +967,22 @@ async function loadSession(sessionId) {
     document.getElementById("chat-policy").value = sess.routing_policy || "balanced";
     document.getElementById("chat-model").value = sess.preferred_model || "";
 
+    activateTab(document.getElementById("tab-btn-chat"));
     clearChatBubbles();
     chatHistory = [];
+    let prevUser = "";
     for (const m of sess.messages || []) {
       chatHistory.push({ role: m.role, content: m.content });
-      const meta = m.model_used
-        ? `${m.model_used} · ${(m.latency_ms || 0).toFixed(0)}ms · $${(m.cost_estimate || 0).toFixed(6)}`
-        : m.meta || "";
-      appendChatBubble(m.role, m.content, meta);
+      if (m.role === "user") {
+        prevUser = m.content;
+        appendChatBubble("user", m.content);
+      } else {
+        const meta = m.model_used
+          ? `${m.model_used} · ${(m.latency_ms || 0).toFixed(0)}ms · $${(m.cost_estimate || 0).toFixed(6)}`
+          : "Assistant";
+        const detail = m.strategy_used ? `Strategy: ${m.strategy_used}` : "";
+        appendChatBubble("assistant", m.content, meta, detail, prevUser);
+      }
     }
     setStatus("chat-status", "");
     refreshSessionsList();
@@ -753,7 +999,7 @@ async function deleteSession(sessionId) {
       headers: buildHeaders(false),
     });
   } catch {
-    // Non-fatal if already gone from ephemeral server
+    // Non-fatal
   }
   if (activeSessionId === sessionId) resetChatUI();
   refreshSessionsList();
@@ -810,12 +1056,16 @@ async function handleChatSubmit(e) {
   const sysPrompt = document.getElementById("chat-system-prompt").value.trim();
 
   sendBtn.disabled = true;
+  sendBtn.hidden = true;
   stopBtn.hidden = !stream;
-  setStatus("chat-status", stream ? "Streaming response..." : "Routing request...");
+  if (!stream) {
+    sendBtn.hidden = false;
+  }
+  setStatus("chat-status", stream ? "Streaming via gateway..." : "Routing request...");
 
   let pushedUserTurn = false;
   let userBubbleRef = null;
-  let assistantBubbleRef = null;
+  let assistantRef = null;
 
   try {
     const sessionId = await createSessionIfNeeded();
@@ -823,6 +1073,7 @@ async function handleChatSubmit(e) {
     chatHistory.push({ role: "user", content: text });
     pushedUserTurn = true;
     input.value = "";
+    if (input.parentNode?.dataset) input.parentNode.dataset.replicatedValue = "";
 
     const payloadMessages = [];
     if (sysPrompt) payloadMessages.push({ role: "system", content: sysPrompt });
@@ -853,13 +1104,16 @@ async function handleChatSubmit(e) {
         "assistant",
         assistantText,
         `${data.selected_model} · ${data.latency_ms.toFixed(0)}ms · $${data.estimated_cost.toFixed(6)}`,
+        `Strategy: ${data.strategy_used} · Intent: ${data.intent} (${data.complexity}) · Tokens: ${data.prompt_tokens}→${data.completion_tokens}`,
+        text,
       );
       persistLocalTurnSnapshot(text, sysPrompt, policy, preferredModel, {
         model_used: data.selected_model,
+        strategy_used: data.strategy_used,
         latency_ms: data.latency_ms,
         cost_estimate: data.estimated_cost,
       });
-      setStatus("chat-status", `Completed via ${data.selected_model}.`);
+      setStatus("chat-status", "");
     } else {
       chatAbortController = new AbortController();
       const res = await fetch(`${API_BASE}/chat/completions`, {
@@ -873,13 +1127,14 @@ async function handleChatSubmit(e) {
         throw new Error(err.detail || `HTTP ${res.status}`);
       }
 
-      assistantBubbleRef = appendChatBubble("assistant", "", "connecting...");
-      const { body: msgBody, metaEl } = assistantBubbleRef;
+      assistantRef = appendChatBubble("assistant", "", "Connecting to provider...", "", text);
+      const { prose, traceSummary, traceBody } = assistantRef;
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       let accumulated = "";
       let selectedModel = "";
+      let strategyInfo = "";
       let doneMeta = null;
 
       while (true) {
@@ -902,19 +1157,22 @@ async function handleChatSubmit(e) {
 
           if (eventType === "meta") {
             selectedModel = parsed.selected_model;
+            strategyInfo = `${parsed.strategy_used} · Intent: ${parsed.intent} (${parsed.complexity})`;
             const flags = (parsed.guardrail_flags || []).length
-              ? ` · guard:${parsed.guardrail_flags.join(",")}`
+              ? ` · Guard: ${parsed.guardrail_flags.join(",")}`
               : "";
-            metaEl.textContent = `${selectedModel} · ${parsed.intent} (${parsed.complexity})${flags}`;
+            traceSummary.textContent = `${selectedModel} · ${parsed.intent} (${parsed.complexity})`;
+            traceBody.textContent = `${strategyInfo}${flags}`;
           } else if (eventType === "delta") {
             accumulated += parsed.content || "";
-            renderMessageContent(msgBody, accumulated);
+            renderMessageContent(prose, accumulated);
             const thread = document.getElementById("chat-thread");
             thread.scrollTop = thread.scrollHeight;
           } else if (eventType === "done") {
             doneMeta = parsed;
-            metaEl.textContent = `${selectedModel} · ${parsed.latency_ms.toFixed(0)}ms · ${parsed.tokens_per_second} tok/s · $${parsed.estimated_cost.toFixed(6)}`;
-            setStatus("chat-status", `Streamed via ${selectedModel}.`);
+            traceSummary.textContent = `${selectedModel} · ${parsed.latency_ms.toFixed(0)}ms · ${parsed.tokens_per_second} tok/s · $${parsed.estimated_cost.toFixed(6)}`;
+            traceBody.textContent = `${strategyInfo} · Tokens: ${parsed.prompt_tokens}→${parsed.completion_tokens} · ${parsed.is_mock ? "Simulated Mock" : "Live API"}`;
+            setStatus("chat-status", "");
           } else if (eventType === "error") {
             throw new Error(parsed.error || "Stream failed");
           }
@@ -924,6 +1182,7 @@ async function handleChatSubmit(e) {
         chatHistory.push({ role: "assistant", content: accumulated });
         persistLocalTurnSnapshot(text, sysPrompt, policy, preferredModel, {
           model_used: selectedModel,
+          strategy_used: strategyInfo,
           latency_ms: doneMeta?.latency_ms || 0,
           cost_estimate: doneMeta?.estimated_cost || 0,
         });
@@ -936,8 +1195,8 @@ async function handleChatSubmit(e) {
     if (err.name === "AbortError") {
       setStatus("chat-status", "Generation stopped.");
     } else {
-      if (assistantBubbleRef && !assistantBubbleRef.body.textContent.trim()) {
-        assistantBubbleRef.bubble.remove();
+      if (assistantRef && !assistantRef.prose.querySelector("p, pre, ul, ol, h2, h3")) {
+        assistantRef.bubble.remove();
       }
       if (pushedUserTurn && chatHistory.length && chatHistory[chatHistory.length - 1].role === "user") {
         chatHistory.pop();
@@ -947,12 +1206,14 @@ async function handleChatSubmit(e) {
           if (empty) empty.hidden = false;
         }
         input.value = text;
+        if (input.parentNode?.dataset) input.parentNode.dataset.replicatedValue = text;
       }
       setStatus("chat-status", `Chat failed: ${err.message}`, true);
     }
   } finally {
     chatAbortController = null;
     sendBtn.disabled = false;
+    sendBtn.hidden = false;
     stopBtn.hidden = true;
   }
 }
@@ -1710,7 +1971,7 @@ function renderModelsGrid() {
     if (m.supports_code) caps.push("Code");
     if (m.supports_reasoning) caps.push("Reasoning");
     if (m.is_custom) caps.push("Custom");
-    if (m.is_local_discovered) caps.push("Local Auto-Discovered");
+    if (m.is_local_discovered) caps.push("Local");
 
     const meta = document.createElement("p");
     meta.className = "num";
@@ -1721,7 +1982,7 @@ function renderModelsGrid() {
 
     const useChatBtn = document.createElement("button");
     useChatBtn.type = "button";
-    useChatBtn.className = "btn-secondary btn-compact";
+    useChatBtn.className = "btn-subtle btn-compact";
     useChatBtn.textContent = "Use in Chat";
     useChatBtn.addEventListener("click", () => {
       document.getElementById("chat-model").value = m.id;
@@ -1733,7 +1994,7 @@ function renderModelsGrid() {
 
     const testBtn = document.createElement("button");
     testBtn.type = "button";
-    testBtn.className = "btn-secondary btn-compact";
+    testBtn.className = "btn-subtle btn-compact";
     testBtn.textContent = "Test in Lab";
     testBtn.addEventListener("click", () => {
       document.getElementById("preferred-model").value = m.id;
@@ -1746,7 +2007,7 @@ function renderModelsGrid() {
     if (m.is_custom) {
       const delBtn = document.createElement("button");
       delBtn.type = "button";
-      delBtn.className = "btn-secondary btn-compact";
+      delBtn.className = "btn-ghost btn-compact";
       delBtn.textContent = "Remove";
       delBtn.addEventListener("click", async () => {
         try {
@@ -1784,8 +2045,27 @@ async function loadModels() {
  * INIT
  * ============================ */
 document.addEventListener("DOMContentLoaded", () => {
-  // Theme switcher & Demo CTA
+  // Sidebar & Drawer bindings
+  document.getElementById("sidebar-collapse-btn")?.addEventListener("click", () => {
+    if (isMobileViewport()) closeMobileDrawer(true);
+    else toggleDesktopSidebar();
+  });
+  document.getElementById("sidebar-open-btn")?.addEventListener("click", () => {
+    if (isMobileViewport()) openMobileDrawer();
+    else toggleDesktopSidebar();
+  });
+  document.getElementById("drawer-backdrop")?.addEventListener("click", () => closeMobileDrawer(true));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && document.body.classList.contains("drawer-open")) {
+      closeMobileDrawer(true);
+    }
+  });
+
+  // Theme & Demo / Provider shortcut CTA bindings
   document.getElementById("theme-toggle-btn")?.addEventListener("click", toggleColorScheme);
+  document.getElementById("footer-keys-btn")?.addEventListener("click", () => {
+    activateTab(document.getElementById("tab-btn-providers"));
+  });
   document.getElementById("demo-cta-btn")?.addEventListener("click", () => {
     activateTab(document.getElementById("tab-btn-providers"));
   });
@@ -1793,13 +2073,14 @@ document.addEventListener("DOMContentLoaded", () => {
     activateTab(document.getElementById("tab-btn-providers"));
   });
 
-  // Starter prompt chips in empty Chat Studio
+  // Starter chips in empty Chat hero
   document.querySelectorAll(".starter-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
       const prompt = chip.dataset.starter;
       const input = document.getElementById("chat-input");
       if (prompt && input) {
         input.value = prompt;
+        if (input.parentNode?.dataset) input.parentNode.dataset.replicatedValue = prompt;
         document.getElementById("chat-form").requestSubmit();
       }
     });
@@ -1819,16 +2100,13 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Hydrate BYOK fields, remember toggle & Test Key buttons
+  // Hydrate BYOK fields & bindings
   const rememberToggle = document.getElementById("byok-remember-toggle");
   if (rememberToggle) {
     rememberToggle.checked = shouldRememberByok();
     rememberToggle.addEventListener("change", () => {
-      if (rememberToggle.checked) {
-        safeStorageSet(window.localStorage, REMEMBER_BYOK_KEY, "1");
-      } else {
-        safeStorageRemove(window.localStorage, REMEMBER_BYOK_KEY);
-      }
+      if (rememberToggle.checked) safeStorageSet(window.localStorage, REMEMBER_BYOK_KEY, "1");
+      else safeStorageRemove(window.localStorage, REMEMBER_BYOK_KEY);
       for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
         const el = document.getElementById(cfg.inputId);
         if (el) setByokValue(cfg.storage, el.value.trim());
@@ -1877,14 +2155,27 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("local-discover-form").addEventListener("submit", handleScanLocalModels);
   document.getElementById("custom-model-form").addEventListener("submit", handleCreateCustomModel);
 
-  // Chat Studio events
+  // Chat Studio events (auto-fit textarea + IME-safe Enter submit)
   const chatForm = document.getElementById("chat-form");
   const chatInput = document.getElementById("chat-input");
-  chatInput.addEventListener("input", () => chatInput.setCustomValidity(""));
+  const supportsFieldSizing = CSS.supports("field-sizing", "content");
+
+  chatInput.addEventListener("input", () => {
+    chatInput.setCustomValidity("");
+    if (!supportsFieldSizing && chatInput.parentNode?.dataset) {
+      chatInput.parentNode.dataset.replicatedValue = chatInput.value;
+    }
+  });
+  chatInput.addEventListener("compositionend", (e) => {
+    lastCompositionEndAt = e.timeStamp;
+  });
   chatInput.addEventListener("keydown", (e) => {
-    if (e.isComposing) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
+      if (e.isComposing) return;
+      if (lastCompositionEndAt !== null && Math.abs(e.timeStamp - lastCompositionEndAt) < 50) {
+        return;
+      }
       chatForm.requestSubmit();
     }
   });
@@ -1893,6 +2184,7 @@ document.addEventListener("DOMContentLoaded", () => {
     chatAbortController?.abort();
   });
   document.getElementById("new-session-btn").addEventListener("click", () => {
+    activateTab(document.getElementById("tab-btn-chat"));
     resetChatUI();
     refreshSessionsList();
     chatInput.focus();

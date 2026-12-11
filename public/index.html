@@ -5,204 +5,250 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
   <script src="theme.js"></script>
-  <title>QChat | Multi-Provider &amp; Local LLM Gateway</title>
-  <meta name="description" content="QChat v3.1 Smart LLM Gateway — route, chat, and benchmark across Google Gemini, Groq, OpenRouter, Hugging Face, and local models.">
+  <title>QChat | Multi-Provider &amp; Local LLM Harness</title>
+  <meta name="description" content="QChat v3.1 Smart LLM Harness — route, stream, compare, and inspect Google Gemini, Groq, OpenRouter, Hugging Face, and local models.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="app-shell">
-    <header class="topbar">
-      <div class="brand-wrap">
-        <img class="brand-logo" src="favicon.svg" width="38" height="38" alt="" aria-hidden="true">
-        <div class="brand-text">
-          <span class="brand-title">QChat Gateway <span class="version-pill mono">v3.1</span></span>
-          <span class="brand-subtitle">Google · Groq · OpenRouter · Hugging Face · Local</span>
+  <div class="app-layout">
+    <button type="button" id="drawer-backdrop" class="drawer-backdrop" aria-label="Close navigation sidebar" tabindex="-1" hidden></button>
+
+    <!-- ===================== SIDEBAR RAIL ===================== -->
+    <aside id="app-sidebar" class="sidebar" aria-label="Workspace navigation and conversations">
+      <div class="sidebar-top">
+        <div class="brand-lockup">
+          <img class="brand-logo" src="favicon.svg" width="28" height="28" alt="" aria-hidden="true">
+          <span class="brand-name">QChat</span>
+          <span class="version-tag mono">3.1</span>
         </div>
+        <button type="button" id="sidebar-collapse-btn" class="icon-btn" aria-label="Toggle sidebar" aria-controls="app-sidebar" aria-expanded="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="3"/>
+            <path d="M9 3v18"/>
+          </svg>
+        </button>
       </div>
 
-      <div class="topbar-right">
-        <div id="api-key-bar" class="api-key-bar" hidden>
-          <label for="api-key-input" class="sr-only">Gateway API Key</label>
-          <input
-            type="password"
-            id="api-key-input"
-            name="api_key"
-            placeholder="Gateway X-API-Key"
-            autocomplete="current-password"
-            autocorrect="off"
-            autocapitalize="none"
-            spellcheck="false"
-          >
-        </div>
+      <button type="button" id="new-session-btn" class="new-chat-btn">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <path d="M12 5v14M5 12h14"/>
+        </svg>
+        <span>New Chat</span>
+      </button>
 
-        <button type="button" id="demo-cta-btn" class="pill-btn pill-warn" hidden>
-          Demo Mode · Connect Keys
+      <nav class="sidebar-nav" role="tablist" aria-orientation="vertical" aria-label="Workspace modes">
+        <button type="button" role="tab" id="tab-btn-chat" class="nav-item icon-start" aria-selected="true">
+          <span>Chat Studio</span>
         </button>
+        <button type="button" role="tab" id="tab-btn-lab" class="nav-item icon-start" aria-selected="false">
+          <span>Routing &amp; Arena</span>
+        </button>
+        <button type="button" role="tab" id="tab-btn-providers" class="nav-item icon-start" aria-selected="false">
+          <span>API Keys &amp; Local</span>
+        </button>
+        <button type="button" role="tab" id="tab-btn-metrics" class="nav-item icon-start" aria-selected="false">
+          <span>Observability</span>
+        </button>
+        <button type="button" role="tab" id="tab-btn-models" class="nav-item icon-start" aria-selected="false">
+          <span>Models Registry</span>
+        </button>
+      </nav>
 
-        <div class="status-pill" aria-live="polite">
+      <div class="sidebar-sessions-wrap">
+        <div class="sidebar-section-label">Recent Conversations</div>
+        <div id="sessions-list" class="sessions-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" id="footer-keys-btn" class="keys-dock-btn">
+          <span class="keys-dock-text">
+            <strong>Provider Keys</strong>
+            <span id="sidebar-keys-hint" class="keys-hint">Connect providers</span>
+          </span>
           <span id="status-dot" class="status-dot" aria-hidden="true"></span>
-          <span id="health-status">Connecting...</span>
+        </button>
+
+        <div class="sidebar-meta-row">
+          <span id="health-status" class="health-caption">Connecting...</span>
+          <button type="button" id="theme-toggle-btn" class="icon-btn" aria-label="Toggle color theme">
+            <svg class="icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+            <svg class="icon-moon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/>
+            </svg>
+            <span class="sr-only theme-label-light">Switch to light theme</span>
+            <span class="sr-only theme-label-dark">Switch to dark theme</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ===================== MAIN WORKSPACE ===================== -->
+    <main id="main-workspace" class="main-shell">
+      <header class="workspace-header">
+        <div class="header-left">
+          <button type="button" id="sidebar-open-btn" class="icon-btn header-sidebar-btn" aria-label="Open sidebar" aria-controls="app-sidebar" aria-expanded="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="3"/>
+              <path d="M9 3v18"/>
+            </svg>
+          </button>
+
+          <div class="model-pill-wrap">
+            <label for="chat-model" class="sr-only">Active Model</label>
+            <select id="chat-model" name="chat_model" class="model-select model-pill-select">
+              <option value="">Auto-Route (Smart Router)</option>
+            </select>
+          </div>
         </div>
 
-        <button type="button" id="theme-toggle-btn" class="icon-toggle-btn" aria-label="Toggle color theme">
-          <svg class="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <circle cx="12" cy="12" r="4"/>
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-          </svg>
-          <svg class="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/>
-          </svg>
-          <span class="sr-only theme-label-light">Switch to light theme</span>
-          <span class="sr-only theme-label-dark">Switch to dark theme</span>
-        </button>
-      </div>
-    </header>
+        <div class="header-right">
+          <div id="api-key-bar" class="api-key-bar" hidden>
+            <label for="api-key-input" class="sr-only">Gateway API Key</label>
+            <input
+              type="password"
+              id="api-key-input"
+              name="api_key"
+              placeholder="Gateway X-API-Key"
+              autocomplete="current-password"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+            >
+          </div>
 
-    <div class="tabs-shell">
-      <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Gateway workspace">
-        <button type="button" role="tab" id="tab-btn-chat" class="tab-item icon-start" aria-selected="true" focusgroupstart>
-          Chat Studio
-        </button>
-        <button type="button" role="tab" id="tab-btn-lab" class="tab-item icon-start" aria-selected="false">
-          Routing &amp; Arena Lab
-        </button>
-        <button type="button" role="tab" id="tab-btn-providers" class="tab-item icon-start" aria-selected="false">
-          Providers &amp; Local
-        </button>
-        <button type="button" role="tab" id="tab-btn-metrics" class="tab-item icon-start" aria-selected="false">
-          Observability
-        </button>
-        <button type="button" role="tab" id="tab-btn-models" class="tab-item icon-start" aria-selected="false">
-          Models Registry
-        </button>
-      </div>
+          <button type="button" id="demo-cta-btn" class="header-cta-pill" hidden>
+            <span class="dot-amber" aria-hidden="true"></span>
+            <span>Demo Mode · Add API Keys</span>
+          </button>
+        </div>
+      </header>
 
-      <!-- ===================== TAB 1: CHAT STUDIO ===================== -->
-      <section role="tabpanel" id="panel-chat" aria-labelledby="tab-btn-chat" tabindex="0">
-        <div class="chat-workspace">
-          <aside class="card sessions-sidebar" aria-label="Chat sessions">
-            <div class="sidebar-header">
-              <h2>Conversations</h2>
-              <button type="button" id="new-session-btn" class="btn-secondary btn-compact">+ New</button>
+      <!-- ===================== VIEW 1: CHAT STUDIO ===================== -->
+      <section role="tabpanel" id="panel-chat" aria-labelledby="tab-btn-chat" class="chat-view" tabindex="0">
+        <div id="chat-thread" class="chat-thread" aria-live="polite">
+          <div id="chat-empty" class="chat-hero">
+            <div class="hero-badge">
+              <img src="favicon.svg" width="44" height="44" alt="" aria-hidden="true">
             </div>
-            <div id="sessions-list" class="sessions-list"></div>
-          </aside>
+            <h1>How can QChat help today?</h1>
+            <p class="hero-sub">Smart routing, live SSE streaming, automatic failover, and multi-turn memory across Google Gemini, Groq, OpenRouter, Hugging Face, and Local models.</p>
 
-          <div class="card chat-main">
-            <div class="chat-toolbar">
-              <div class="field">
-                <label for="chat-policy">Policy</label>
-                <select id="chat-policy" name="chat_policy" class="model-select">
-                  <option value="balanced">Balanced (Auto)</option>
-                  <option value="speed_first">Speed First</option>
-                  <option value="cost_saver">Cost Saver</option>
-                  <option value="quality_max">Quality Max</option>
-                  <option value="local_first">Local First (Offline)</option>
-                </select>
-              </div>
-
-              <div class="field field-wide">
-                <label for="chat-model">Model</label>
-                <select id="chat-model" name="chat_model" class="model-select">
-                  <option value="">Auto-Route (Smart Router)</option>
-                </select>
-              </div>
-
-              <div class="checkbox-field">
-                <input type="checkbox" id="chat-stream-toggle" name="stream" checked>
-                <label for="chat-stream-toggle">SSE Stream</label>
-              </div>
+            <div id="chat-demo-banner" class="hero-notice" hidden>
+              <span>Running in simulated <strong>Demo Mode</strong>. Add a Google Gemini, Groq, OpenRouter, or Hugging Face key for live AI responses.</span>
+              <button type="button" id="hero-connect-keys-btn" class="btn-subtle btn-compact">Connect Keys</button>
             </div>
 
-            <details class="accordion-item system-prompt-details">
-              <summary>System Instruction</summary>
-              <div class="accordion-body">
-                <div class="field">
-                  <label for="chat-system-prompt" class="sr-only">System Prompt</label>
-                  <textarea
-                    id="chat-system-prompt"
-                    name="system_prompt"
-                    rows="2"
-                    placeholder="Optional system instruction (e.g., Answer concisely with runnable code)."
-                  ></textarea>
-                </div>
+            <div class="starter-chips" aria-label="Quick starter prompts">
+              <button type="button" class="starter-chip" data-starter="Write a clean FastAPI health endpoint with pytest unit tests.">
+                <span class="chip-title">FastAPI &amp; Pytest</span>
+                <span class="chip-desc">Health endpoint with tests</span>
+              </button>
+              <button type="button" class="starter-chip" data-starter="Compare PostgreSQL vs SQLite for an early-stage SaaS backend.">
+                <span class="chip-title">Architecture</span>
+                <span class="chip-desc">PostgreSQL vs SQLite</span>
+              </button>
+              <button type="button" class="starter-chip" data-starter="Explain why an async Python TaskGroup might deadlock and how to fix it.">
+                <span class="chip-title">Async Debug</span>
+                <span class="chip-desc">Fix TaskGroup deadlocks</span>
+              </button>
+              <button type="button" class="starter-chip" data-starter="Summarize the 5 most impactful REST API security headers.">
+                <span class="chip-title">Security Audit</span>
+                <span class="chip-desc">Top 5 API headers</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer-dock">
+          <div class="composer-shell">
+            <details id="system-prompt-drawer" class="system-prompt-drawer">
+              <summary class="system-summary">System instruction</summary>
+              <div class="system-prompt-inner">
+                <label for="chat-system-prompt" class="sr-only">System Prompt</label>
+                <textarea
+                  id="chat-system-prompt"
+                  name="system_prompt"
+                  rows="2"
+                  placeholder="Optional system instruction (e.g., Answer concisely with runnable examples)."
+                ></textarea>
               </div>
             </details>
 
-            <div id="chat-thread" class="chat-thread" aria-live="polite">
-              <div id="chat-empty" class="chat-hero">
-                <img src="favicon.svg" width="44" height="44" alt="" aria-hidden="true" class="hero-icon">
-                <h1>What should QChat route today?</h1>
-                <p class="hero-sub">Smart prompt routing, SSE streaming, automatic provider fallback, and multi-turn memory across 5 ecosystems.</p>
+            <div id="chat-status" class="composer-status" role="status" aria-live="polite"></div>
 
-                <div id="chat-demo-banner" class="callout-banner" hidden>
-                  <span><strong>Demo Mode Active:</strong> Add a free Google Gemini, Groq, OpenRouter, or Hugging Face key for live AI answers.</span>
-                  <button type="button" id="hero-connect-keys-btn" class="btn-secondary btn-compact">Add API Keys</button>
-                </div>
-
-                <div class="starter-grid" aria-label="Starter prompts">
-                  <button type="button" class="starter-chip" data-starter="Write a clean FastAPI health endpoint with pytest unit tests.">
-                    <strong>Python &amp; FastAPI</strong>
-                    <span>Health check + pytest suite</span>
-                  </button>
-                  <button type="button" class="starter-chip" data-starter="Compare PostgreSQL vs SQLite for an early-stage SaaS backend.">
-                    <strong>Architecture</strong>
-                    <span>PostgreSQL vs SQLite trade-offs</span>
-                  </button>
-                  <button type="button" class="starter-chip" data-starter="Explain why an async Python TaskGroup might deadlock and how to fix it.">
-                    <strong>Debugging</strong>
-                    <span>Fix async TaskGroup deadlock</span>
-                  </button>
-                  <button type="button" class="starter-chip" data-starter="Summarize the 5 most impactful REST API security headers.">
-                    <strong>Quick Answer</strong>
-                    <span>Essential API security headers</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div id="chat-status" class="form-status" role="status" aria-live="polite"></div>
-
-            <form id="chat-form" class="chat-composer" novalidate>
-              <div class="field chat-input-wrap">
+            <form id="chat-form" class="composer-box" novalidate>
+              <div class="growable-textarea" data-replicated-value="">
                 <label for="chat-input" class="sr-only">Message</label>
                 <textarea
                   id="chat-input"
                   name="message"
-                  rows="2"
+                  rows="1"
                   required
-                  placeholder="Ask anything... (Enter to send, Shift+Enter for new line)"
+                  placeholder="Message QChat... (Enter to send, Shift+Enter for new line)"
                 ></textarea>
               </div>
-              <div class="chat-composer-actions">
-                <button type="submit" id="chat-send-btn" class="btn-primary">Send</button>
-                <button type="button" id="chat-stop-btn" class="btn-secondary" hidden>Stop</button>
+
+              <div class="composer-controls">
+                <div class="composer-pills">
+                  <div class="inline-select-pill">
+                    <label for="chat-policy" class="sr-only">Routing Policy</label>
+                    <select id="chat-policy" name="chat_policy" class="model-select compact-select">
+                      <option value="balanced">Balanced</option>
+                      <option value="speed_first">Speed First</option>
+                      <option value="cost_saver">Cost Saver</option>
+                      <option value="quality_max">Quality Max</option>
+                      <option value="local_first">Local First</option>
+                    </select>
+                  </div>
+
+                  <label class="toggle-pill" for="chat-stream-toggle">
+                    <input type="checkbox" id="chat-stream-toggle" name="stream" checked>
+                    <span>Stream</span>
+                  </label>
+                </div>
+
+                <div class="composer-submit-wrap">
+                  <button type="button" id="chat-stop-btn" class="send-circle-btn stop-btn" aria-label="Stop generation" hidden>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <rect x="5" y="5" width="14" height="14" rx="2"/>
+                    </svg>
+                  </button>
+                  <button type="submit" id="chat-send-btn" class="send-circle-btn" aria-label="Send message">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 19V5M5 12l7-7 7 7"/>
+                    </svg>
+                  </button>
+                </div>
               </div>
             </form>
+            <p class="composer-footnote">QChat may generate simulated Demo replies when provider API keys are unset.</p>
           </div>
         </div>
       </section>
 
-      <!-- ===================== TAB 2: ROUTING & ARENA LAB ===================== -->
-      <section role="tabpanel" id="panel-lab" aria-labelledby="tab-btn-lab" hidden>
-        <div class="panel-inner">
-          <div class="section-intro">
+      <!-- ===================== VIEW 2: ROUTING & ARENA LAB ===================== -->
+      <section role="tabpanel" id="panel-lab" aria-labelledby="tab-btn-lab" class="workspace-scroll" hidden>
+        <div class="workspace-container">
+          <div class="view-header">
             <h1>Routing, Guardrails &amp; Arena Lab</h1>
-            <p>Test smart router candidate scoring, inspect PII guardrails and semantic cache hits, or benchmark models side-by-side.</p>
+            <p>Inspect real-time smart router scoring, PII guardrails, semantic cache similarity, shadow comparisons, or 3-model concurrent benchmarks.</p>
           </div>
 
           <div class="presets-bar" aria-label="Prompt presets">
-            <span class="hint">Quick Presets:</span>
+            <span class="hint">Presets:</span>
             <button type="button" class="chip-btn preset-btn" data-preset="fact">Quick Fact</button>
             <button type="button" class="chip-btn preset-btn" data-preset="code">Python Refactor</button>
             <button type="button" class="chip-btn preset-btn" data-preset="arch">Architecture ADR</button>
-            <button type="button" class="chip-btn preset-btn" data-preset="pii">PII Redaction Test</button>
+            <button type="button" class="chip-btn preset-btn" data-preset="pii">PII Guardrail</button>
           </div>
 
           <div class="playground-grid">
-            <form id="analyze-form" class="card form-card" aria-labelledby="prompt-form-heading" novalidate>
-              <h2 id="prompt-form-heading">Prompt &amp; Routing Config</h2>
+            <form id="analyze-form" class="surface-card form-card" aria-labelledby="prompt-form-heading" novalidate>
+              <h2 id="prompt-form-heading">Prompt &amp; Policy</h2>
 
               <div class="controls-row">
                 <div class="field field-wide">
@@ -213,13 +259,13 @@
                 </div>
 
                 <div class="field">
-                  <label for="routing-policy">Routing Policy</label>
+                  <label for="routing-policy">Policy</label>
                   <select id="routing-policy" name="routing_policy" class="model-select">
                     <option value="balanced">Balanced</option>
                     <option value="speed_first">Speed First</option>
                     <option value="cost_saver">Cost Saver</option>
                     <option value="quality_max">Quality Max</option>
-                    <option value="local_first">Local First (Offline)</option>
+                    <option value="local_first">Local First</option>
                   </select>
                 </div>
               </div>
@@ -234,14 +280,14 @@
                   rows="5"
                   required
                   aria-describedby="prompt-help"
-                  placeholder="Enter a prompt, pick a preset above, or choose a template..."
+                  placeholder="Enter a prompt, choose a template, or click a preset above..."
                 ></textarea>
-                <span id="prompt-help" class="hint">Tip: Press Ctrl+Enter (or Cmd+Enter) to execute.</span>
+                <span id="prompt-help" class="hint">Ctrl+Enter (or Cmd+Enter) to execute.</span>
               </div>
 
               <div class="accordion" aria-label="Advanced routing settings">
                 <details class="accordion-item">
-                  <summary>Model Override, Limits &amp; Budget</summary>
+                  <summary>Model Override, Limits &amp; Cost Cap</summary>
                   <div class="accordion-body">
                     <div class="controls-row">
                       <div class="field field-wide">
@@ -270,7 +316,7 @@
                 </details>
 
                 <details class="accordion-item">
-                  <summary>Guardrails, Semantic Cache, Shadow &amp; Templates</summary>
+                  <summary>Guardrails, Cache, Shadow &amp; Save Template</summary>
                   <div class="accordion-body">
                     <div class="controls-row">
                       <div class="field">
@@ -282,7 +328,6 @@
                           <option value="off">Off</option>
                         </select>
                       </div>
-
                       <div class="field field-wide">
                         <label for="shadow-model">Shadow Candidate</label>
                         <select id="shadow-model" name="shadow_model" class="model-select">
@@ -292,20 +337,20 @@
                     </div>
 
                     <div class="controls-row">
-                      <div class="checkbox-field">
+                      <label class="checkbox-field" for="semantic-cache">
                         <input type="checkbox" id="semantic-cache" name="semantic_cache" checked>
-                        <label for="semantic-cache">Semantic Cache</label>
-                      </div>
-                      <div class="checkbox-field">
+                        <span>Semantic Cache</span>
+                      </label>
+                      <label class="checkbox-field" for="shadow-mode">
                         <input type="checkbox" id="shadow-mode" name="shadow_mode">
-                        <label for="shadow-mode">Run Shadow Compare</label>
-                      </div>
+                        <span>Shadow Compare</span>
+                      </label>
                     </div>
 
                     <div class="save-template-row">
-                      <label for="new-template-name" class="sr-only">Save current prompt as template</label>
-                      <input type="text" id="new-template-name" placeholder="Save prompt as template (e.g., API Auditor)">
-                      <button type="button" id="save-template-btn" class="btn-secondary btn-compact">Save Template</button>
+                      <label for="new-template-name" class="sr-only">Template name</label>
+                      <input type="text" id="new-template-name" placeholder="Save current prompt as template...">
+                      <button type="button" id="save-template-btn" class="btn-subtle btn-compact">Save</button>
                     </div>
                   </div>
                 </details>
@@ -314,17 +359,17 @@
               <div id="form-status" class="form-status" role="status" aria-live="polite"></div>
 
               <div class="form-actions">
-                <button type="submit" id="submit-btn" class="btn-primary">Execute &amp; Inspect</button>
-                <button type="button" id="arena-btn" class="btn-secondary">Run 3-Model Arena</button>
-                <button type="button" id="clear-btn" class="btn-secondary">Clear</button>
+                <button type="submit" id="submit-btn" class="btn-accent">Execute &amp; Inspect</button>
+                <button type="button" id="arena-btn" class="btn-subtle">Run 3-Model Arena</button>
+                <button type="button" id="clear-btn" class="btn-ghost">Clear</button>
               </div>
             </form>
 
-            <div class="card results-card" aria-live="polite">
+            <div class="surface-card results-card" aria-live="polite">
               <h2>Decision &amp; Benchmark Output</h2>
 
               <div id="results-empty" class="empty-state">
-                <p>Run a prompt to inspect candidate scores, guardrails, semantic caching, shadow outputs, or run a 3-model concurrent Arena.</p>
+                <p>Run a prompt to visualize candidate routing scores, cache status, guardrails, shadow runs, or concurrent Arena latency.</p>
               </div>
 
               <div id="results-loading" class="loading-state" hidden>
@@ -361,9 +406,7 @@
                 </div>
 
                 <div class="response-box">
-                  <div class="badge-row">
-                    <h3>Primary Response</h3>
-                  </div>
+                  <h3>Primary Output</h3>
                   <div class="copyable">
                     <span class="copy">
                       <button type="button" class="copy-button" command="--copy" commandfor="res-text" aria-label="Copy primary response">
@@ -406,24 +449,24 @@
         </div>
       </section>
 
-      <!-- ===================== TAB 3: PROVIDERS & LOCAL ===================== -->
-      <section role="tabpanel" id="panel-providers" aria-labelledby="tab-btn-providers" hidden>
-        <div class="panel-inner">
-          <div class="section-intro">
-            <h1>Providers, API Keys &amp; Local Models</h1>
-            <p>Connect Google Gemini, Groq, OpenRouter, and Hugging Face keys from your browser or server environment, test live connectivity, and manage custom models.</p>
+      <!-- ===================== VIEW 3: PROVIDERS & KEYS ===================== -->
+      <section role="tabpanel" id="panel-providers" aria-labelledby="tab-btn-providers" class="workspace-scroll" hidden>
+        <div class="workspace-container">
+          <div class="view-header">
+            <h1>API Keys, Providers &amp; Local Models</h1>
+            <p>Connect Google Gemini, Groq, OpenRouter, or Hugging Face directly from your browser, test live credentials, and register custom models.</p>
           </div>
 
           <div id="providers-status" class="form-status" role="status" aria-live="polite"></div>
           <div id="providers-status-grid" class="overview-grid"></div>
 
           <div class="playground-grid">
-            <form id="byok-form" class="card" novalidate>
+            <form id="byok-form" class="surface-card" novalidate>
               <div class="badge-row">
-                <h2>Cloud Provider API Keys (BYOK)</h2>
+                <h2>Browser BYOK Keys</h2>
                 <span class="badge">Direct HTTPS</span>
               </div>
-              <p class="hint">Keys are stored in browser `sessionStorage` by default (cleared when tab closes), or check below to remember across browser restarts.</p>
+              <p class="hint">Stored in <code>sessionStorage</code> by default (auto-cleared on tab close), or toggle remember below.</p>
 
               <div class="key-group">
                 <div class="field-header">
@@ -432,7 +475,7 @@
                 </div>
                 <div class="key-input-row">
                   <input type="password" id="key-google" placeholder="AIza..." autocomplete="off">
-                  <button type="button" class="btn-secondary btn-compact test-key-btn" data-provider="google">Test</button>
+                  <button type="button" class="btn-subtle btn-compact test-key-btn" data-provider="google">Test</button>
                 </div>
               </div>
 
@@ -443,7 +486,7 @@
                 </div>
                 <div class="key-input-row">
                   <input type="password" id="key-groq" placeholder="gsk_..." autocomplete="off">
-                  <button type="button" class="btn-secondary btn-compact test-key-btn" data-provider="groq">Test</button>
+                  <button type="button" class="btn-subtle btn-compact test-key-btn" data-provider="groq">Test</button>
                 </div>
               </div>
 
@@ -454,7 +497,7 @@
                 </div>
                 <div class="key-input-row">
                   <input type="password" id="key-openrouter" placeholder="sk-or-..." autocomplete="off">
-                  <button type="button" class="btn-secondary btn-compact test-key-btn" data-provider="openrouter">Test</button>
+                  <button type="button" class="btn-subtle btn-compact test-key-btn" data-provider="openrouter">Test</button>
                 </div>
               </div>
 
@@ -465,38 +508,37 @@
                 </div>
                 <div class="key-input-row">
                   <input type="password" id="key-hf" placeholder="hf_..." autocomplete="off">
-                  <button type="button" class="btn-secondary btn-compact test-key-btn" data-provider="huggingface">Test</button>
+                  <button type="button" class="btn-subtle btn-compact test-key-btn" data-provider="huggingface">Test</button>
                 </div>
               </div>
 
-              <div class="checkbox-field">
+              <label class="checkbox-field" for="byok-remember-toggle">
                 <input type="checkbox" id="byok-remember-toggle">
-                <label for="byok-remember-toggle">Remember keys on this browser (localStorage)</label>
-              </div>
+                <span>Remember keys on this browser (localStorage)</span>
+              </label>
 
               <div class="form-actions">
-                <button type="submit" class="btn-primary">Save API Keys</button>
-                <button type="button" id="clear-byok-btn" class="btn-secondary">Clear All Keys</button>
+                <button type="submit" class="btn-accent">Save API Keys</button>
+                <button type="button" id="clear-byok-btn" class="btn-ghost">Clear Keys</button>
               </div>
             </form>
 
-            <div class="panel-inner">
-              <div id="cloud-local-notice" class="card notice-card" hidden>
+            <div class="stack-col">
+              <div id="cloud-local-notice" class="surface-card notice-card" hidden>
                 <div class="badge-row">
-                  <h2>Cloud Hosting Notice (Vercel)</h2>
+                  <h2>Cloud Environment (Vercel)</h2>
                   <span class="badge warn">Cloud Deployment</span>
                 </div>
-                <p class="hint">This instance is hosted in the cloud, so it cannot reach <code>localhost:11434</code> (Ollama / LM Studio) on your computer. Use <strong>Google Gemini</strong>, <strong>Groq</strong>, <strong>OpenRouter</strong>, or <strong>Hugging Face</strong> keys on the left, or run QChat locally with <code>start.bat</code> / Docker for offline models.</p>
+                <p class="hint">This URL runs in Vercel's cloud runtime and cannot reach <code>localhost:11434</code> (Ollama / LM Studio) on your machine. Use Google Gemini, Groq, OpenRouter, or Hugging Face on the left, or run QChat locally with <code>start.bat</code> for offline GGUF models.</p>
               </div>
 
-              <details id="local-scanner-details" class="card accordion-item" open>
-                <summary>Local Downloaded Models (Ollama / LM Studio / llama.cpp)</summary>
+              <details id="local-scanner-details" class="surface-card accordion-item" open>
+                <summary>Local Runner Discovery (Ollama / LM Studio)</summary>
                 <div class="accordion-body">
                   <form id="local-discover-form" class="nested-form" novalidate>
-                    <p class="hint">Probes local Ollama (<code>http://localhost:11434</code>) and LM Studio (<code>http://localhost:1234/v1</code>) when running on your local machine.</p>
-
+                    <p class="hint">Scans local Ollama (<code>http://localhost:11434</code>) and LM Studio (<code>http://localhost:1234/v1</code>).</p>
                     <div class="field">
-                      <label for="local-url-input">Local Loopback URL (optional)</label>
+                      <label for="local-url-input">Loopback URL (optional)</label>
                       <input
                         type="url"
                         id="local-url-input"
@@ -506,17 +548,14 @@
                         spellcheck="false"
                       >
                     </div>
-
-                    <button type="submit" id="scan-local-btn" class="btn-secondary">Scan Local Models</button>
+                    <button type="submit" id="scan-local-btn" class="btn-subtle">Scan Local Models</button>
                     <div id="local-discovered-list" class="sessions-list"></div>
                   </form>
                 </div>
               </details>
 
-              <form id="custom-model-form" class="card" novalidate>
+              <form id="custom-model-form" class="surface-card" novalidate>
                 <h2>Register Custom Model</h2>
-                <p class="hint">Add any custom model ID from Hugging Face, OpenRouter, Google, Groq, or Local runners.</p>
-
                 <div class="controls-row">
                   <div class="field">
                     <label for="custom-provider">Provider</label>
@@ -525,10 +564,9 @@
                       <option value="groq">Groq</option>
                       <option value="openrouter">OpenRouter</option>
                       <option value="huggingface">Hugging Face</option>
-                      <option value="local">Local (On-Device)</option>
+                      <option value="local">Local</option>
                     </select>
                   </div>
-
                   <div class="field">
                     <label for="custom-tier">Tier</label>
                     <select id="custom-tier" class="model-select">
@@ -543,11 +581,11 @@
                 <div class="controls-row">
                   <div class="field field-wide">
                     <label for="custom-model-id">Model ID <span aria-hidden="true">*</span></label>
-                    <input type="text" id="custom-model-id" required placeholder="e.g., deepseek-ai/DeepSeek-R1 or gemini-4-hydrogen">
+                    <input type="text" id="custom-model-id" required placeholder="e.g., gemini-4-hydrogen or deepseek-ai/DeepSeek-R1">
                   </div>
                   <div class="field">
-                    <label for="custom-display-name">Display Name</label>
-                    <input type="text" id="custom-display-name" placeholder="Optional label">
+                    <label for="custom-display-name">Label</label>
+                    <input type="text" id="custom-display-name" placeholder="Optional display name">
                   </div>
                 </div>
 
@@ -562,38 +600,38 @@
                   </div>
                 </div>
 
-                <button type="submit" class="btn-secondary">Add Model to Registry</button>
+                <button type="submit" class="btn-subtle">Add Custom Model</button>
               </form>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- ===================== TAB 4: OBSERVABILITY ===================== -->
-      <section role="tabpanel" id="panel-metrics" aria-labelledby="tab-btn-metrics" hidden>
-        <div class="panel-inner">
+      <!-- ===================== VIEW 4: OBSERVABILITY ===================== -->
+      <section role="tabpanel" id="panel-metrics" aria-labelledby="tab-btn-metrics" class="workspace-scroll" hidden>
+        <div class="workspace-container">
           <div class="section-header-row">
-            <div class="section-intro">
+            <div class="view-header">
               <h1>Observability &amp; Resilience</h1>
-              <p>P50/P95 latency, throughput, daily budget burn, circuit states, exports, and Prometheus metrics.</p>
+              <p>P50/P95 latency, throughput, daily spend caps, circuit states, and Prometheus export.</p>
             </div>
             <div class="toolbar-actions">
-              <div class="checkbox-field">
+              <label class="checkbox-field" for="auto-refresh-toggle">
                 <input type="checkbox" id="auto-refresh-toggle">
-                <label for="auto-refresh-toggle">Auto (10s)</label>
-              </div>
-              <button type="button" id="refresh-metrics-btn" class="btn-secondary btn-compact">Refresh</button>
-              <button type="button" id="export-csv-btn" class="btn-secondary btn-compact">CSV</button>
-              <button type="button" id="export-json-btn" class="btn-secondary btn-compact">JSON</button>
-              <button type="button" id="reset-circuits-btn" class="btn-secondary btn-compact">Reset Circuits</button>
-              <a href="/metrics" target="_blank" rel="noopener" class="btn-secondary btn-compact link-btn">Prometheus ↗</a>
+                <span>Auto (10s)</span>
+              </label>
+              <button type="button" id="refresh-metrics-btn" class="btn-subtle btn-compact">Refresh</button>
+              <button type="button" id="export-csv-btn" class="btn-subtle btn-compact">CSV</button>
+              <button type="button" id="export-json-btn" class="btn-subtle btn-compact">JSON</button>
+              <button type="button" id="reset-circuits-btn" class="btn-subtle btn-compact">Reset Circuits</button>
+              <a href="/metrics" target="_blank" rel="noopener" class="btn-subtle btn-compact link-btn">Prometheus ↗</a>
             </div>
           </div>
 
           <div id="metrics-status" class="form-status" role="status" aria-live="polite"></div>
           <div id="metrics-overview" class="overview-grid"></div>
 
-          <div id="budget-card" class="card" hidden>
+          <div id="budget-card" class="surface-card" hidden>
             <div class="badge-row">
               <h2>Daily Budget Utilization</h2>
               <span id="budget-label" class="mono num"></span>
@@ -601,22 +639,22 @@
             <progress id="budget-progress" class="score-progress" value="0" max="100" aria-label="Daily budget utilization"></progress>
           </div>
 
-          <div class="card">
-            <h2>Model Latency &amp; Throughput</h2>
+          <div class="surface-card">
+            <h2>Model Latency Distribution</h2>
             <div id="metrics-chart-wrap" class="latency-chart-grid"></div>
           </div>
 
-          <div class="card">
+          <div class="surface-card">
             <h2>Circuit Breakers</h2>
             <div id="circuits-grid" class="circuits-grid"></div>
           </div>
 
-          <div class="card">
+          <div class="surface-card">
             <h2>Per-Model Performance</h2>
             <div id="per-model-stats" class="model-stats-grid"></div>
           </div>
 
-          <div class="card">
+          <div class="surface-card">
             <div tabindex="0" role="region" aria-labelledby="logs-table-caption" class="table-wrapper">
               <table class="logs-table">
                 <caption id="logs-table-caption">Recent Gateway Requests</caption>
@@ -637,12 +675,12 @@
             </div>
           </div>
 
-          <details id="prom-preview-details" class="card accordion-item">
-            <summary>Live Prometheus Metrics Preview (/metrics)</summary>
+          <details id="prom-preview-details" class="surface-card accordion-item">
+            <summary>Live Prometheus Metrics (/metrics)</summary>
             <div class="accordion-body">
               <div class="badge-row">
-                <span class="hint">Fetches authenticated telemetry using your gateway key if required.</span>
-                <button type="button" id="load-prom-btn" class="btn-secondary btn-compact">Load Raw /metrics</button>
+                <span class="hint">Reads raw Prometheus exposition with active gateway credentials.</span>
+                <button type="button" id="load-prom-btn" class="btn-subtle btn-compact">Fetch /metrics</button>
               </div>
               <pre id="prom-preview-text" class="response-text mono"></pre>
             </div>
@@ -650,13 +688,13 @@
         </div>
       </section>
 
-      <!-- ===================== TAB 5: MODELS REGISTRY ===================== -->
-      <section role="tabpanel" id="panel-models" aria-labelledby="tab-btn-models" hidden>
-        <div class="panel-inner">
+      <!-- ===================== VIEW 5: MODELS REGISTRY ===================== -->
+      <section role="tabpanel" id="panel-models" aria-labelledby="tab-btn-models" class="workspace-scroll" hidden>
+        <div class="workspace-container">
           <div class="section-header-row">
-            <div class="section-intro">
+            <div class="view-header">
               <h1>Models Registry</h1>
-              <p>Built-in and custom models exposed via <code>/api/v1/models</code> and <code>/v1/models</code>.</p>
+              <p>Registered models available via <code>/api/v1/models</code> and OpenAI-compatible <code>/v1/models</code>.</p>
             </div>
             <search>
               <form id="models-filter-form" class="models-filter-bar" role="search">
@@ -665,7 +703,7 @@
                   type="search"
                   id="models-search"
                   name="q"
-                  placeholder="Search models or capabilities..."
+                  placeholder="Search models, providers, tiers..."
                   autocorrect="off"
                   autocapitalize="none"
                   spellcheck="false"
@@ -687,7 +725,7 @@
           <div id="models-grid" class="models-grid"></div>
         </div>
       </section>
-    </div>
+    </main>
   </div>
 
   <script src="app.js" defer></script>
