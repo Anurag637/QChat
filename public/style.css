@@ -2688,10 +2688,66 @@ body.shared-viewer-mode .msg-feedback-row {
   display: none;
 }
 
+@media (display-mode: standalone) {
+  .install-app-btn {
+    display: none;
+  }
+}
+
+.install-guide-note {
+  margin: 0;
+  padding: 0.65rem 0.75rem;
+  border-radius: 10px;
+  border: 1px solid color-mix(in oklab, var(--accent) 35%, var(--hairline));
+  background-color: color-mix(in oklab, var(--accent) 8%, var(--bg-elevated));
+  color: var(--text-main);
+}
+
+.install-steps-list {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--text-main);
+}
+
 @media (max-width: 640px) {
+  .workspace-header {
+    padding-inline: 0.6rem;
+    gap: 0.35rem;
+  }
+
+  .header-right {
+    gap: 0.35rem;
+  }
+
+  .header-right button {
+    white-space: nowrap;
+  }
+
+  .model-pill-select {
+    max-inline-size: 132px;
+    font-size: 0.78rem;
+    padding: 0.3rem 0.45rem;
+  }
+
+  .install-app-btn,
   .header-account-btn {
     padding-inline: 0.5rem;
-    font-size: 0.76rem;
+    font-size: 0.74rem;
+  }
+
+  .header-account-btn {
+    max-inline-size: 96px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .header-cta-pill {
+    padding: 0.3rem 0.45rem;
   }
 
   .header-cta-pill span:last-child {

@@ -3613,33 +3613,63 @@ document.addEventListener("DOMContentLoaded", () => {
   // Progressive Web App (PWA) installability & static app-shell registration
   let deferredInstallPrompt = null;
   const installBtn = document.getElementById("install-app-btn");
+  const installGuideDialog = document.getElementById("install-guide-dialog");
+  const installGuideNote = document.getElementById("install-guide-note");
+  bindLightDismiss(installGuideDialog);
+
   const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
-  if (installBtn && !isStandalone) {
-    window.addEventListener("beforeinstallprompt", (e) => {
-      e.preventDefault();
-      deferredInstallPrompt = e;
-      installBtn.hidden = false;
-    });
-    installBtn.addEventListener("click", async () => {
-      if (!deferredInstallPrompt) return;
-      installBtn.disabled = true;
-      try {
-        await deferredInstallPrompt.prompt();
-        const choice = await deferredInstallPrompt.userChoice;
-        if (choice?.outcome === "accepted") {
-          installBtn.hidden = true;
-        }
-      } catch {
-        /* Browser declined install prompt */
-      } finally {
-        deferredInstallPrompt = null;
-        installBtn.disabled = false;
-      }
-    });
-    window.addEventListener("appinstalled", () => {
-      deferredInstallPrompt = null;
+  const openInstallGuide = () => {
+    if (!installGuideDialog || typeof installGuideDialog.showModal !== "function") return;
+    if (installGuideNote) {
+      installGuideNote.textContent =
+        "One-click browser popup is paused (for example after a recent uninstall or on this browser). You can still install anytime using the menu below:";
+    }
+    installGuideDialog.returnValue = "";
+    installGuideDialog.showModal();
+  };
+
+  document.getElementById("install-guide-close-btn")?.addEventListener("click", () => {
+    installGuideDialog?.close("cancel");
+  });
+  document.getElementById("install-guide-done-btn")?.addEventListener("click", () => {
+    installGuideDialog?.close("done");
+  });
+
+  if (installBtn) {
+    if (isStandalone) {
       installBtn.hidden = true;
-    });
+    } else {
+      installBtn.hidden = false;
+      window.addEventListener("beforeinstallprompt", (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        installBtn.hidden = false;
+      });
+      installBtn.addEventListener("click", async () => {
+        if (!deferredInstallPrompt) {
+          openInstallGuide();
+          return;
+        }
+        installBtn.disabled = true;
+        try {
+          await deferredInstallPrompt.prompt();
+          const choice = await deferredInstallPrompt.userChoice;
+          if (choice?.outcome === "accepted") {
+            installBtn.hidden = true;
+          }
+        } catch {
+          openInstallGuide();
+        } finally {
+          deferredInstallPrompt = null;
+          installBtn.disabled = false;
+        }
+      });
+      window.addEventListener("appinstalled", () => {
+        deferredInstallPrompt = null;
+        installBtn.hidden = true;
+        installGuideDialog?.close("installed");
+      });
+    }
   }
 
   if ("serviceWorker" in navigator) {

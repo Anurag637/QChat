@@ -165,7 +165,7 @@
 
           <button type="button" id="share-session-btn" class="btn-subtle btn-compact" hidden>Share Link</button>
           <button type="button" id="unshare-session-btn" class="btn-ghost btn-compact" hidden>Unshare</button>
-          <button type="button" id="install-app-btn" class="btn-subtle btn-compact install-app-btn" hidden>Install App</button>
+          <button type="button" id="install-app-btn" class="btn-subtle btn-compact install-app-btn">Install App</button>
 
           <button type="button" id="demo-cta-btn" class="header-cta-pill" hidden>
             <span class="dot-amber" aria-hidden="true"></span>
@@ -1005,6 +1005,35 @@
       <div class="dialog-footer">
         <button type="button" id="profile-logout-btn" class="btn-ghost btn-compact">Sign Out</button>
         <button type="button" id="profile-done-btn" class="btn-subtle btn-compact">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="install-guide-dialog" class="keys-dialog auth-dialog" closedby="any" aria-labelledby="install-guide-title">
+    <div class="dialog-surface">
+      <div class="dialog-header">
+        <div>
+          <h1 id="install-guide-title">Install QChat App</h1>
+          <p class="hint">Run QChat in its own standalone desktop or mobile window with automatic updates.</p>
+        </div>
+        <button type="button" id="install-guide-close-btn" class="icon-btn" aria-label="Close dialog">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+
+      <p id="install-guide-note" class="hint install-guide-note"></p>
+
+      <ol class="install-steps-list">
+        <li><strong>Google Chrome (Desktop):</strong> Click the address bar install icon or <strong>⋮</strong> menu → <strong>Cast, save, and share</strong> → <strong>Install page as app...</strong></li>
+        <li><strong>Microsoft Edge (Desktop):</strong> Click the address bar install icon or <strong>⋯</strong> menu → <strong>Apps</strong> → <strong>Install this site as an app</strong>.</li>
+        <li><strong>Android / iPhone:</strong> Chrome menu → <strong>Add to Home screen</strong> (Android) or Safari <strong>Share</strong> → <strong>Add to Home Screen</strong> (iOS).</li>
+      </ol>
+
+      <div class="dialog-footer">
+        <span class="hint">Already installed? Launch QChat from your Apps list.</span>
+        <button type="button" id="install-guide-done-btn" class="btn-accent btn-compact" autofocus>Got it</button>
       </div>
     </div>
   </dialog>
