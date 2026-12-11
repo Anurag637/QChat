@@ -16,6 +16,7 @@ class ModelInfo(BaseModel):
     avg_latency_ms: float
     supports_code: bool
     supports_reasoning: bool
+    supports_vision: bool = False
     circuit_state: str = "closed"
     is_custom: bool = False
     is_local_discovered: bool = False
@@ -59,3 +60,16 @@ class ProviderTestResponse(BaseModel):
     provider: str
     ok: bool
     message: str
+
+
+class ProviderSyncItem(BaseModel):
+    provider: str
+    ok: bool
+    message: str
+    synced_count: int = 0
+
+
+class ProviderSyncResponse(BaseModel):
+    synced_providers: List[str]
+    total_models: int
+    results: List[ProviderSyncItem]

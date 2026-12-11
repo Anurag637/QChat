@@ -35,6 +35,7 @@ from backend.app.schemas.routing import (
 )
 from backend.app.services.model_service import CustomModelService
 from backend.app.services.monitoring_service import MonitoringService
+from backend.app.services.provider_catalog import get_cached_live_model_ids
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,7 @@ class RoutingService:
         await enforce_daily_budget(self.db)
         await CustomModelService.sync_from_db(self.db)
         telemetry_hints = await MonitoringService.get_telemetry_hints(self.db)
+        allowed_live_ids = get_cached_live_model_ids(self.providers, self.provider_keys)
 
         live_providers = self._live_providers()
         try:
@@ -90,6 +92,7 @@ class RoutingService:
                 max_cost_usd=request.max_cost_usd,
                 live_providers=live_providers,
                 telemetry_hints=telemetry_hints,
+                allowed_live_ids=allowed_live_ids,
             )
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -320,6 +323,7 @@ class RoutingService:
         await enforce_daily_budget(self.db)
         await CustomModelService.sync_from_db(self.db)
         telemetry_hints = await MonitoringService.get_telemetry_hints(self.db)
+        allowed_live_ids = get_cached_live_model_ids(self.providers, self.provider_keys)
 
         specs: List[ModelSpec] = []
         if request.models:
@@ -335,6 +339,7 @@ class RoutingService:
                 max_tokens=request.max_tokens,
                 live_providers=self._live_providers(),
                 telemetry_hints=telemetry_hints,
+                allowed_live_ids=allowed_live_ids,
             )
             specs = plan.ranked_candidates[:3]
 

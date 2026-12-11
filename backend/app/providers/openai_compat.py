@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
@@ -290,6 +291,51 @@ class OpenAICompatibleProvider:
             is_mock=True,
         )
 
+    _NON_CHAT_MODEL_RE = re.compile(
+        r"(whisper|tts|embedding|embed|imagen|veo|lyria|nano-banana|aqa|guard|safeguard|moderation|orpheus|speech|realtime|transcribe|-audio)",
+        re.IGNORECASE,
+    )
+
+    async def fetch_live_models(self, api_key_override: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
+        """Query the provider's /models endpoint to retrieve active chat-capable model IDs."""
+        active_key = (api_key_override or self.api_key or "").strip() or None
+        if not active_key:
+            return None
+
+        headers = {"Authorization": f"Bearer {active_key}", **self.extra_headers}
+        try:
+            res = await self._client.get(f"{self.base_url}/models", headers=headers, timeout=5.0)
+            if res.status_code >= 400:
+                return None
+            payload = res.json()
+            raw_list = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(raw_list, list):
+                return None
+            seen: set[str] = set()
+            models: List[Dict[str, Any]] = []
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                raw_id = str(item.get("id") or "").strip()
+                if not raw_id:
+                    continue
+                if self.provider_name == "Google" and raw_id.startswith("models/"):
+                    raw_id = raw_id[len("models/"):]
+                if self._NON_CHAT_MODEL_RE.search(raw_id):
+                    continue
+                if raw_id in seen:
+                    continue
+                seen.add(raw_id)
+                models.append(
+                    {
+                        "id": raw_id,
+                        "context_length": int(item.get("context_window") or item.get("context_length") or 32768),
+                    }
+                )
+            return models
+        except Exception:
+            return None
+
     async def check_credentials(self, api_key_override: Optional[str] = None) -> tuple[bool, str]:
         """Verify whether the configured or BYOK API key is accepted by the provider."""
         active_key = (api_key_override or self.api_key or "").strip() or None
@@ -305,6 +351,20 @@ class OpenAICompatibleProvider:
         try:
             res = await self._client.get(verify_url, headers=headers)
             if res.status_code < 400:
+                if verify_url.endswith("/models"):
+                    try:
+                        data = res.json().get("data") or []
+                        chat_count = sum(
+                            1
+                            for item in data
+                            if isinstance(item, dict)
+                            and item.get("id")
+                            and not self._NON_CHAT_MODEL_RE.search(str(item.get("id")))
+                        )
+                        if chat_count:
+                            return True, f"{self.provider_name} API key verified ({chat_count} active models)."
+                    except Exception:
+                        pass
                 return True, f"{self.provider_name} API key verified."
             return False, self._extract_error_detail(res.status_code, res.text)
         except Exception as exc:

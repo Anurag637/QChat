@@ -27,6 +27,7 @@ from backend.app.resilience.circuit_breaker import CircuitBreakerRegistry, Circu
 from backend.app.resilience.rate_limiter import SlidingWindowRateLimiter
 from backend.app.services.model_service import CustomModelService
 from backend.app.services.monitoring_service import MonitoringService
+from backend.app.services.provider_catalog import clear_catalog_cache
 from backend.app.services.template_service import TemplateService
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     settings = get_settings()
     setup_logging()
+    clear_catalog_cache()
     model_registry.reset_defaults()
     await init_db()
     async with get_session_factory()() as db:

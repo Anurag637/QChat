@@ -34,6 +34,7 @@ from backend.app.schemas.chat import (
 )
 from backend.app.services.model_service import CustomModelService
 from backend.app.services.monitoring_service import MonitoringService
+from backend.app.services.provider_catalog import get_cached_live_model_ids, resolve_live_model_ids
 
 
 class ChatService:
@@ -195,7 +196,13 @@ class ChatService:
                 fallback_from = primary.id if fallback_triggered else None
                 break
             breaker.record_failure()
-            if is_provider_wide_error(res.error):
+            if "(404)" in (res.error or ""):
+                await resolve_live_model_ids(
+                    {candidate.provider: provider},
+                    self.provider_keys,
+                    force_refresh=True,
+                )
+            elif is_provider_wide_error(res.error):
                 skipped_providers.add(candidate.provider)
             result = res
 
@@ -319,7 +326,13 @@ class ChatService:
                     error_msg = chunk.error
                     candidate_had_error = True
                     breaker.record_failure()
-                    if is_provider_wide_error(chunk.error):
+                    if "(404)" in chunk.error:
+                        await resolve_live_model_ids(
+                            {candidate.provider: provider},
+                            self.provider_keys,
+                            force_refresh=True,
+                        )
+                    elif is_provider_wide_error(chunk.error):
                         skipped_providers.add(candidate.provider)
                     if chunks:
                         # Bytes were already streamed to the client on this candidate; abort cleanly.
@@ -462,6 +475,7 @@ class ChatService:
         await enforce_daily_budget(self.db)
         await CustomModelService.sync_from_db(self.db)
         telemetry_hints = await MonitoringService.get_telemetry_hints(self.db)
+        allowed_live_ids = get_cached_live_model_ids(self.providers, self.provider_keys)
 
         guard_mode = get_settings().GUARDRAILS_MODE
         all_flags: List[str] = []
@@ -526,6 +540,11 @@ class ChatService:
                 self.db.add(session_obj)
                 await self.db.flush()
 
+        has_images = any(
+            bool(att.get("data_url"))
+            for m in sanitized_messages
+            for att in m.get("attachments", [])
+        )
         try:
             plan = self.router.analyze_prompt(
                 prompt=sanitized_last_user,
@@ -534,6 +553,8 @@ class ChatService:
                 routing_policy=request.routing_policy or (session_obj.routing_policy if session_obj else "balanced"),
                 live_providers=self._live_providers(),
                 telemetry_hints=telemetry_hints,
+                require_vision=has_images,
+                allowed_live_ids=allowed_live_ids,
             )
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

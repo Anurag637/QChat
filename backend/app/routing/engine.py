@@ -84,6 +84,8 @@ class SmartRouter:
         max_cost_usd: Optional[float] = None,
         live_providers: Optional[Set[str]] = None,
         telemetry_hints: Optional[Dict[str, Dict[str, float]]] = None,
+        require_vision: bool = False,
+        allowed_live_ids: Optional[Dict[str, Set[str]]] = None,
     ) -> RoutingPlan:
         """Analyze prompt characteristics and pick an ordered execution plan."""
         intent = self._classify_intent(prompt)
@@ -112,6 +114,7 @@ class SmartRouter:
                 policy=policy,
                 live_providers=live_set,
                 telemetry_hints=hints,
+                require_vision=require_vision,
             )
             override_breakdown = self._score_breakdown(
                 override,
@@ -120,6 +123,7 @@ class SmartRouter:
                 policy=policy,
                 live_providers=live_set,
                 telemetry_hints=hints,
+                require_vision=require_vision,
                 selected=True,
             )
             candidate_scores = [override_breakdown] + [
@@ -130,6 +134,7 @@ class SmartRouter:
                     policy=policy,
                     live_providers=live_set,
                     telemetry_hints=hints,
+                    require_vision=require_vision,
                     selected=False,
                 )
                 for m, _ in others
@@ -152,6 +157,15 @@ class SmartRouter:
 
         eligible = [m for m in healthy if m.max_tokens >= max_tokens] or healthy
 
+        if allowed_live_ids:
+            accessible = [
+                m
+                for m in eligible
+                if m.provider not in allowed_live_ids or m.id in allowed_live_ids[m.provider]
+            ]
+            if accessible:
+                eligible = accessible
+
         budget_note = ""
         if max_cost_usd is not None and max_cost_usd > 0:
             projected_tokens = estimated_tokens + max_tokens
@@ -172,6 +186,7 @@ class SmartRouter:
             policy=policy,
             live_providers=live_set,
             telemetry_hints=hints,
+            require_vision=require_vision,
         )
         selected = scored[0][0]
         ranked_models = [m for m, _ in scored]
@@ -185,6 +200,7 @@ class SmartRouter:
                 policy=policy,
                 live_providers=live_set,
                 telemetry_hints=hints,
+                require_vision=require_vision,
                 selected=(m.id == selected.id),
             )
             for m in ranked_models
@@ -243,6 +259,7 @@ class SmartRouter:
         policy: RoutingPolicy,
         live_providers: Set[str],
         telemetry_hints: Optional[Dict[str, Dict[str, float]]] = None,
+        require_vision: bool = False,
     ) -> List[Tuple[ModelSpec, float]]:
         hints = telemetry_hints or {}
         scored = [
@@ -255,6 +272,7 @@ class SmartRouter:
                     policy=policy,
                     live_providers=live_providers,
                     telemetry_hint=hints.get(m.id),
+                    require_vision=require_vision,
                 )[0],
             )
             for m in models
@@ -271,6 +289,7 @@ class SmartRouter:
         live_providers: Set[str],
         selected: bool,
         telemetry_hints: Optional[Dict[str, Dict[str, float]]] = None,
+        require_vision: bool = False,
     ) -> CandidateScore:
         hints = telemetry_hints or {}
         total, cap, spd, cst = self._score_components(
@@ -280,6 +299,7 @@ class SmartRouter:
             policy=policy,
             live_providers=live_providers,
             telemetry_hint=hints.get(model.id),
+            require_vision=require_vision,
         )
         return CandidateScore(
             model_id=model.id,
@@ -301,6 +321,7 @@ class SmartRouter:
         policy: RoutingPolicy,
         live_providers: Set[str],
         telemetry_hint: Optional[Dict[str, float]] = None,
+        require_vision: bool = False,
     ) -> Tuple[float, float, float, float]:
         cap = 0.20
         if intent == "code":
@@ -340,7 +361,10 @@ class SmartRouter:
             total += 0.50
 
         if live_providers and model.provider in live_providers:
-            total += 0.25
+            total += 0.60
+
+        if require_vision:
+            total += 0.40 if model.supports_vision else -0.40
 
         return round(total, 4), cap, speed, cost
 

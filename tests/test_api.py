@@ -706,3 +706,80 @@ def test_streaming_automatic_fallback_on_model_404(make_client):
 
     health = client.get("/health").json()
     assert "groq/openai/gpt-oss-20b" in health["open_circuits"]
+
+
+def test_provider_live_catalog_sync_and_google_prefix_stripping(make_client):
+    def google_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "models/gemini-3.8-flash"},
+                        {"id": "models/gemini-4-carbon"},
+                        {"id": "models/text-embedding-004"},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "llama-dynamic-active", "context_window": 65536},
+                        {"id": "whisper-large-v3"},
+                    ]
+                },
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "llama-dynamic-active"
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Dynamic model OK"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 3}},
+        )
+
+    client = make_client()
+    client.app.state.providers["google"] = OpenAICompatibleProvider(
+        provider_name="Google",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        api_key=None,
+        env_var_name="GOOGLE_API_KEY",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(google_handler)),
+    )
+    client.app.state.providers["groq"] = OpenAICompatibleProvider(
+        provider_name="Groq",
+        base_url="https://api.groq.com/openai/v1",
+        api_key=None,
+        env_var_name="GROQ_API_KEY",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(groq_handler)),
+    )
+
+    sync_res = client.post(
+        "/api/v1/models/providers/sync",
+        headers={"X-Google-Key": "g-key-1", "X-Groq-Key": "grq-key-1"},
+    )
+    assert sync_res.status_code == 200
+    sdata = sync_res.json()
+    assert set(sdata["synced_providers"]) == {"google", "groq"}
+    by_prov = {r["provider"]: r for r in sdata["results"]}
+    assert by_prov["google"]["synced_count"] == 2  # excludes text-embedding-004
+    assert by_prov["groq"]["synced_count"] == 1  # excludes whisper-large-v3
+
+    models = client.get("/api/v1/models").json()
+    ids = {m["id"] for m in models}
+    assert "google/gemini-4-carbon" in ids
+    assert "groq/llama-dynamic-active" in ids
+    assert not any("text-embedding-004" in mid or "whisper-large-v3" in mid for mid in ids)
+
+    # SmartRouter auto-picks ONLY models accessible on that Groq key without hitting 404 defaults
+    run = client.post(
+        "/api/v1/routing/analyze",
+        headers={"X-Groq-Key": "grq-key-1"},
+        json={"prompt": "Hello dynamic sync!"},
+    )
+    assert run.status_code == 200
+    assert run.json()["selected_model"] == "groq/llama-dynamic-active"
+    assert run.json()["response_text"] == "Dynamic model OK"

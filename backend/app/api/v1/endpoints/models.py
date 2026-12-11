@@ -15,10 +15,13 @@ from backend.app.schemas.model import (
     LocalDiscoverResponse,
     ModelInfo,
     ProviderStatusItem,
+    ProviderSyncItem,
+    ProviderSyncResponse,
     ProviderTestRequest,
     ProviderTestResponse,
 )
 from backend.app.services.model_service import CustomModelService
+from backend.app.services.provider_catalog import sync_all_live_providers
 
 router = APIRouter()
 
@@ -38,6 +41,7 @@ def _spec_to_info(m: ModelSpec, request: Request) -> ModelInfo:
         avg_latency_ms=m.avg_latency_ms,
         supports_code=m.supports_code,
         supports_reasoning=m.supports_reasoning,
+        supports_vision=m.supports_vision,
         circuit_state=circuits.get(m.id).snapshot().state,
         is_custom=m.is_custom,
         is_local_discovered=m.is_local_discovered,
@@ -152,3 +156,19 @@ async def test_provider_credentials(
     byok = extract_provider_keys(request)
     ok, msg = await provider.check_credentials(api_key_override=byok.get(payload.provider))
     return ProviderTestResponse(provider=payload.provider, ok=ok, message=msg)
+
+
+@router.post("/providers/sync", response_model=ProviderSyncResponse)
+async def sync_providers_catalog(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    _: str | None = Depends(require_api_key),
+) -> ProviderSyncResponse:
+    """Verify all active cloud API keys in parallel and sync accessible live model catalogs."""
+    await CustomModelService.sync_from_db(db)
+    data = await sync_all_live_providers(get_providers(request), extract_provider_keys(request))
+    return ProviderSyncResponse(
+        synced_providers=data["synced_providers"],
+        total_models=data["total_models"],
+        results=[ProviderSyncItem(**item) for item in data["results"]],
+    )

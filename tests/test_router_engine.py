@@ -40,16 +40,16 @@ def test_preferred_model_override_and_open_circuit_guard():
 
     plan = router.analyze_prompt(
         "Hello world",
-        preferred_model="mistralai/Mistral-7B-Instruct-v0.3",
+        preferred_model="mistralai/Mistral-Large-4-1T-A52B",
     )
-    assert plan.selected_model.id == "mistralai/Mistral-7B-Instruct-v0.3"
+    assert plan.selected_model.id == "mistralai/Mistral-Large-4-1T-A52B"
     assert plan.strategy_used.startswith("manual_override")
 
-    circuits.get("mistralai/Mistral-7B-Instruct-v0.3").record_failure()
+    circuits.get("mistralai/Mistral-Large-4-1T-A52B").record_failure()
     with pytest.raises(ConnectionAbortedError):
         router.analyze_prompt(
             "Hello world",
-            preferred_model="mistralai/Mistral-7B-Instruct-v0.3",
+            preferred_model="mistralai/Mistral-Large-4-1T-A52B",
         )
 
 
@@ -114,3 +114,20 @@ def test_telemetry_hints_adjust_routing_scores():
     base_by_id = {c.model_id: c.total_score for c in baseline.candidate_scores}
     assert scores_by_id[runner_up.model_id] > base_by_id[runner_up.model_id]
     assert scores_by_id[winner_id] < base_by_id[winner_id]
+
+
+def test_vision_and_allowed_live_ids_routing():
+    router = SmartRouter()
+    vision_plan = router.analyze_prompt(
+        "Analyze this screenshot",
+        live_providers={"groq", "google"},
+        require_vision=True,
+    )
+    assert vision_plan.selected_model.supports_vision is True
+
+    scoped_plan = router.analyze_prompt(
+        "What is 2 + 2?",
+        live_providers={"groq"},
+        allowed_live_ids={"groq": {"groq/openai/gpt-oss-120b"}},
+    )
+    assert scoped_plan.selected_model.id == "groq/openai/gpt-oss-120b"

@@ -2618,6 +2618,7 @@ function renderModelsGrid() {
     const caps = [];
     if (m.supports_code) caps.push("Code");
     if (m.supports_reasoning) caps.push("Reasoning");
+    if (m.supports_vision) caps.push("Vision");
     if (m.is_custom) caps.push("Custom");
     if (m.is_local_discovered) caps.push("Local");
 
@@ -2833,6 +2834,42 @@ document.addEventListener("DOMContentLoaded", () => {
 
   syncByokInputsFromStorage();
 
+  async function syncAndVerifyAllKeys(statusId) {
+    setStatus(statusId, "Verifying keys & syncing live models...");
+    try {
+      const res = await fetch(`${API_BASE}/models/providers/sync`, {
+        method: "POST",
+        headers: buildHeaders(false),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      await populateModelSelects();
+      await checkHealth();
+      await loadProvidersStatus();
+
+      if (!data.results || data.results.length === 0) {
+        setStatus(statusId, "Saved (Demo Mode — add at least one provider key to go live).");
+        return data;
+      }
+      const summary = data.results
+        .map((r) =>
+          r.ok
+            ? `${r.provider.toUpperCase()} ✓ (${r.synced_count} models)`
+            : `${r.provider.toUpperCase()} ✕ (${r.message})`,
+        )
+        .join(" · ");
+      const anyFailed = data.results.some((r) => !r.ok);
+      setStatus(statusId, summary, anyFailed);
+      return data;
+    } catch (err) {
+      setStatus(statusId, `Sync failed: ${err.message}`, true);
+      return null;
+    }
+  }
+
   document.getElementById("byok-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
@@ -2840,14 +2877,16 @@ document.addEventListener("DOMContentLoaded", () => {
       if (el) setByokValue(cfg.storage, el.value.trim());
     }
     syncByokInputsFromStorage();
-    setStatus(
-      "providers-status",
-      shouldRememberByok()
-        ? "API keys saved in browser localStorage."
-        : "API keys saved for this browser session.",
-    );
-    await checkHealth();
-    await loadProvidersStatus();
+    await syncAndVerifyAllKeys("providers-status");
+  });
+
+  document.getElementById("verify-all-keys-btn")?.addEventListener("click", async () => {
+    for (const cfg of Object.values(BYOK_STORAGE_KEYS)) {
+      const el = document.getElementById(cfg.inputId);
+      if (el) setByokValue(cfg.storage, el.value.trim());
+    }
+    syncByokInputsFromStorage();
+    await syncAndVerifyAllKeys("providers-status");
   });
 
   document.getElementById("keys-dialog-form")?.addEventListener("submit", async (e) => {
@@ -2857,10 +2896,12 @@ document.addEventListener("DOMContentLoaded", () => {
       if (el) setByokValue(cfg.storage, el.value.trim());
     }
     syncByokInputsFromStorage();
-    await checkHealth();
-    await populateModelSelects();
-    keysDialog?.close("saved");
-    setStatus("chat-status", "Provider API keys saved.");
+    const syncRes = await syncAndVerifyAllKeys("dialog-keys-status");
+    const allOk = !syncRes?.results?.some((r) => !r.ok);
+    if (allOk) {
+      keysDialog?.close("saved");
+      setStatus("chat-status", syncRes?.results?.length ? "Provider API keys verified & live models synced." : "Saved.");
+    }
   });
 
   const clearAllByokKeys = async (statusId) => {
@@ -3035,7 +3076,15 @@ document.addEventListener("DOMContentLoaded", () => {
       setStatus("form-status", "Enter X-API-Key in the top bar to authenticate.");
       return;
     }
-    populateModelSelects();
+    const hasByok = Object.values(BYOK_STORAGE_KEYS).some((cfg) => getByokValue(cfg.storage).trim());
+    const hasServerLive = Array.isArray(health?.live_providers) && health.live_providers.length > 0;
+    if (hasByok || hasServerLive) {
+      fetch(`${API_BASE}/models/providers/sync`, { method: "POST", headers: buildHeaders(false) })
+        .then(() => populateModelSelects())
+        .catch(() => populateModelSelects());
+    } else {
+      populateModelSelects();
+    }
     loadTemplates();
     refreshSessionsList();
   });
