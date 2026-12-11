@@ -114,6 +114,10 @@ def create_app() -> FastAPI:
                 "frame-ancestors 'none'; "
                 "form-action 'self'"
             )
+        if request.url.path.startswith(("/api/v1/auth", "/api/v1/sessions")) and not request.url.path.startswith(
+            "/api/v1/sessions/public"
+        ):
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     @app.exception_handler(Exception)
@@ -165,6 +169,7 @@ def create_app() -> FastAPI:
                 os.environ.get("VERCEL") and settings.resolved_database_url.startswith("sqlite")
             ),
             "auth_required": bool(settings.resolved_api_keys),
+            "auth_secret_configured": settings.auth_secret_configured,
             "allow_client_keys": settings.ALLOW_CLIENT_PROVIDER_KEYS,
             "rate_limit_enabled": settings.RATE_LIMIT_ENABLED,
             "semantic_cache_enabled": settings.SEMANTIC_CACHE_ENABLED,

@@ -1,5 +1,5 @@
-import hashlib
 import os
+import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import List, Optional
@@ -8,6 +8,7 @@ from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
+_EPHEMERAL_FALLBACK_AUTH_SECRET = secrets.token_urlsafe(48)
 
 
 class Settings(BaseSettings):
@@ -105,12 +106,15 @@ class Settings(BaseSettings):
         return (self.GOOGLE_API_KEY or self.GEMINI_API_KEY or "").strip() or None
 
     @property
+    def auth_secret_configured(self) -> bool:
+        return bool((self.AUTH_SECRET or "").strip())
+
+    @property
     def resolved_auth_secret(self) -> str:
         raw = (self.AUTH_SECRET or "").strip()
         if raw:
             return raw
-        seed = f"qchat-auth:{self.APP_NAME}:{self.resolved_database_url}"
-        return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+        return _EPHEMERAL_FALLBACK_AUTH_SECRET
 
     @property
     def google_oauth_enabled(self) -> bool:

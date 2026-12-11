@@ -1,3 +1,4 @@
+import os
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -15,6 +16,7 @@ from backend.app.db.models import User
 from backend.app.db.session import get_db
 from backend.app.models.registry import ModelSpec, model_registry
 from backend.app.providers.local import LocalProvider, discover_local_models
+from backend.app.resilience.rate_limiter import enforce_rate_limit
 from backend.app.schemas.model import (
     CustomModelCreateRequest,
     LocalDiscoverRequest,
@@ -115,13 +117,18 @@ async def list_providers_status(
     return items
 
 
-@router.post("/local/discover", response_model=LocalDiscoverResponse)
+@router.post("/local/discover", response_model=LocalDiscoverResponse, dependencies=[Depends(enforce_rate_limit)])
 async def discover_local(
     payload: LocalDiscoverRequest,
     request: Request,
     _: str | None = Depends(require_api_key),
 ) -> LocalDiscoverResponse:
     """Probe local Ollama / LM Studio / llama.cpp endpoints and register downloaded models."""
+    if os.environ.get("VERCEL"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Local runner discovery is disabled in cloud serverless deployments.",
+        )
     providers = get_providers(request)
     local_provider = providers.get("local")
     if not isinstance(local_provider, LocalProvider):
@@ -138,7 +145,12 @@ async def discover_local(
     )
 
 
-@router.post("/custom", response_model=ModelInfo, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/custom",
+    response_model=ModelInfo,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(enforce_rate_limit)],
+)
 async def create_custom_model(
     payload: CustomModelCreateRequest,
     request: Request,
@@ -151,7 +163,11 @@ async def create_custom_model(
     return _spec_to_info(spec, request)
 
 
-@router.delete("/custom/{model_id:path}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/custom/{model_id:path}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(enforce_rate_limit)],
+)
 async def delete_custom_model(
     model_id: str,
     db: AsyncSession = Depends(get_db),
@@ -162,7 +178,11 @@ async def delete_custom_model(
     await CustomModelService(db, user_id=user.id if user else None).delete_custom_model(model_id)
 
 
-@router.post("/providers/test", response_model=ProviderTestResponse)
+@router.post(
+    "/providers/test",
+    response_model=ProviderTestResponse,
+    dependencies=[Depends(enforce_rate_limit)],
+)
 async def test_provider_credentials(
     payload: ProviderTestRequest,
     request: Request,
@@ -180,7 +200,11 @@ async def test_provider_credentials(
     return ProviderTestResponse(provider=payload.provider, ok=ok, message=msg)
 
 
-@router.post("/providers/sync", response_model=ProviderSyncResponse)
+@router.post(
+    "/providers/sync",
+    response_model=ProviderSyncResponse,
+    dependencies=[Depends(enforce_rate_limit)],
+)
 async def sync_providers_catalog(
     request: Request,
     db: AsyncSession = Depends(get_db),

@@ -156,12 +156,17 @@ class AuthService:
         name = str(profile.get("name") or email.split("@")[0] or "Google User").strip()[:120]
         avatar_url = str(profile.get("picture") or "").strip()[:500] or None
 
-        if not google_sub or not email:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incomplete Google profile.")
+        if not google_sub or not email or not email_verified:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Verified Google email is required for sign-in.",
+            )
 
         user = (await self.db.execute(select(User).where(User.google_sub == google_sub))).scalar_one_or_none()
-        if user is None and email_verified:
+        matched_by_email_only = False
+        if user is None:
             user = (await self.db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+            matched_by_email_only = user is not None
 
         now = datetime.now(timezone.utc)
         if user is None:
@@ -177,6 +182,10 @@ class AuthService:
             )
             self.db.add(user)
         else:
+            # Invalidate unverified local password when verified Google ownership takes over
+            # an unlinked email-only account (prevents pre-OAuth account hijacking).
+            if matched_by_email_only and user.google_sub is None and user.password_hash is not None:
+                user.password_hash = None
             user.google_sub = user.google_sub or google_sub
             if avatar_url:
                 user.avatar_url = avatar_url
@@ -227,6 +236,11 @@ class AuthService:
                     detail=f"Unsupported vault provider '{provider}'.",
                 )
             cleaned = (raw_val or "").strip()
+            if cleaned and (len(cleaned) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned)):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Invalid API key format for '{provider}'.",
+                )
             existing = (
                 await self.db.execute(
                     select(UserProviderKey).where(

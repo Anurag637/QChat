@@ -57,7 +57,7 @@ def extract_provider_keys(request: Request) -> Dict[str, str]:
     keys: Dict[str, str] = {}
     for provider_name, header_name in _BYOK_HEADERS.items():
         val = (request.headers.get(header_name) or "").strip()
-        if val:
+        if val and len(val) <= 512 and not any(ord(c) < 32 or ord(c) == 127 for c in val):
             keys[provider_name] = val
     return keys
 

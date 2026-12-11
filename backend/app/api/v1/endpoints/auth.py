@@ -1,3 +1,4 @@
+import re
 from typing import List, Optional
 from urllib.parse import urlencode
 
@@ -10,6 +11,12 @@ from backend.app.core.config import get_settings
 from backend.app.core.security import create_oauth_state_token, verify_oauth_state_token
 from backend.app.db.models import User
 from backend.app.db.session import get_db
+from backend.app.resilience.rate_limiter import (
+    check_login_lockout,
+    clear_login_failures,
+    enforce_auth_rate_limit,
+    record_login_failure,
+)
 from backend.app.schemas.auth import (
     AuthLoginRequest,
     AuthRegisterRequest,
@@ -47,8 +54,10 @@ def _google_redirect_uri(request: Request) -> str:
     settings = get_settings()
     if settings.GOOGLE_OAUTH_REDIRECT_URI and settings.GOOGLE_OAUTH_REDIRECT_URI.strip():
         return settings.GOOGLE_OAUTH_REDIRECT_URI.strip()
-    proto = request.headers.get("X-Forwarded-Proto") or request.url.scheme
-    host = request.headers.get("Host") or request.url.netloc
+    raw_proto = (request.headers.get("X-Forwarded-Proto") or request.url.scheme or "https").strip().lower()
+    proto = raw_proto if raw_proto in ("http", "https") else request.url.scheme
+    raw_host = (request.headers.get("Host") or request.url.netloc or "").strip()
+    host = raw_host if re.fullmatch(r"[A-Za-z0-9.\-:]+", raw_host) else request.url.netloc
     return f"{proto}://{host}/api/v1/auth/google/callback"
 
 
@@ -74,7 +83,12 @@ async def auth_me(
     )
 
 
-@router.post("/register", response_model=AuthStateResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/register",
+    response_model=AuthStateResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
 async def register(
     payload: AuthRegisterRequest,
     request: Request,
@@ -92,15 +106,26 @@ async def register(
     )
 
 
-@router.post("/login", response_model=AuthStateResponse)
+@router.post(
+    "/login",
+    response_model=AuthStateResponse,
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
 async def login(
     payload: AuthLoginRequest,
     request: Request,
     response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> AuthStateResponse:
+    await check_login_lockout(request, payload.email)
     svc = AuthService(db)
-    user, token = await svc.authenticate_email_user(payload)
+    try:
+        user, token = await svc.authenticate_email_user(payload)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            await record_login_failure(request, payload.email)
+        raise
+    await clear_login_failures(request, payload.email)
     _set_session_cookie(response, request, token)
     return AuthStateResponse(
         authenticated=True,
@@ -116,7 +141,11 @@ async def logout(response: Response) -> dict:
     return {"status": "logged_out"}
 
 
-@router.patch("/profile", response_model=UserProfileResponse)
+@router.patch(
+    "/profile",
+    response_model=UserProfileResponse,
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
 async def update_profile(
     payload: UserProfileUpdateRequest,
     user: User = Depends(require_authenticated_user),
@@ -135,7 +164,11 @@ async def list_vault_keys(
     return await AuthService(db).list_vault_keys(user.id)
 
 
-@router.put("/vault/keys", response_model=List[VaultKeyStatusItem])
+@router.put(
+    "/vault/keys",
+    response_model=List[VaultKeyStatusItem],
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
 async def update_vault_keys(
     payload: VaultKeysUpdateRequest,
     user: User = Depends(require_authenticated_user),
@@ -144,7 +177,11 @@ async def update_vault_keys(
     return await AuthService(db).upsert_vault_keys(user.id, payload.keys)
 
 
-@router.delete("/vault/keys/{provider}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/vault/keys/{provider}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
 async def delete_vault_key(
     provider: str,
     user: User = Depends(require_authenticated_user),
@@ -153,7 +190,7 @@ async def delete_vault_key(
     await AuthService(db).delete_vault_key(user.id, provider)
 
 
-@router.get("/google/login")
+@router.get("/google/login", dependencies=[Depends(enforce_auth_rate_limit)])
 async def google_oauth_login(request: Request):
     settings = get_settings()
     if not settings.google_oauth_enabled:
@@ -187,7 +224,7 @@ async def google_oauth_login(request: Request):
     return redirect
 
 
-@router.get("/google/callback")
+@router.get("/google/callback", dependencies=[Depends(enforce_auth_rate_limit)])
 async def google_oauth_callback(
     request: Request,
     code: Optional[str] = Query(default=None),

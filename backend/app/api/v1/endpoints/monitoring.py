@@ -7,6 +7,7 @@ from backend.app.api.deps import get_circuits, get_optional_current_user
 from backend.app.core.security import require_api_key
 from backend.app.db.models import User
 from backend.app.db.session import get_db
+from backend.app.resilience.rate_limiter import enforce_rate_limit
 from backend.app.schemas.metrics import MetricsResponse
 from backend.app.services.monitoring_service import MonitoringService
 
@@ -50,7 +51,7 @@ async def export_logs(
     )
 
 
-@router.post("/circuits/reset")
+@router.post("/circuits/reset", dependencies=[Depends(enforce_rate_limit)])
 async def reset_circuits(
     request: Request,
     model_id: Optional[str] = Query(default=None),

@@ -1,17 +1,37 @@
+import re
 from typing import Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
+
+
+def _normalize_valid_email(value: str) -> str:
+    cleaned = (value or "").strip().lower()
+    if len(cleaned) > 254 or not _EMAIL_RE.match(cleaned):
+        raise ValueError("Please enter a valid email address.")
+    return cleaned
 
 
 class AuthRegisterRequest(BaseModel):
-    email: str = Field(..., min_length=5, max_length=255)
+    email: str = Field(..., min_length=5, max_length=254)
     name: str = Field(..., min_length=1, max_length=120)
     password: str = Field(..., min_length=8, max_length=128)
 
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, v: str) -> str:
+        return _normalize_valid_email(v)
+
 
 class AuthLoginRequest(BaseModel):
-    email: str = Field(..., min_length=5, max_length=255)
+    email: str = Field(..., min_length=5, max_length=254)
     password: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, v: str) -> str:
+        return _normalize_valid_email(v)
 
 
 class UserProfileUpdateRequest(BaseModel):

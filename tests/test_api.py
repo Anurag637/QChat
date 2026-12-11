@@ -1090,3 +1090,176 @@ def test_schema_migrations_add_user_columns_to_legacy_tables(tmp_path):
     sess_cols = {row[1] for row in vconn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
     vconn.close()
     assert {"share_token", "is_public"}.issubset(sess_cols)
+
+
+def test_rate_limit_cannot_be_bypassed_by_fake_api_key_headers(make_client):
+    client = make_client(RATE_LIMIT_ENABLED="true", RATE_LIMIT_REQUESTS="2", RATE_LIMIT_WINDOW_SECONDS="60")
+    r1 = client.post(
+        "/api/v1/routing/analyze",
+        headers={"X-API-Key": "attacker-random-1"},
+        json={"prompt": "Bypass attempt 1"},
+    )
+    r2 = client.post(
+        "/api/v1/routing/analyze",
+        headers={"Authorization": "Bearer attacker-random-2"},
+        json={"prompt": "Bypass attempt 2"},
+    )
+    r3 = client.post(
+        "/api/v1/routing/analyze",
+        headers={"X-API-Key": "attacker-random-3"},
+        json={"prompt": "Bypass attempt 3"},
+    )
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r3.status_code == 429
+
+
+def test_auth_rate_limit_and_login_bruteforce_lockout(make_client):
+    client = make_client(RATE_LIMIT_ENABLED="true", RATE_LIMIT_REQUESTS="100", RATE_LIMIT_WINDOW_SECONDS="60")
+    reg = client.post(
+        "/api/v1/auth/register",
+        json={"email": "victim_brute@example.com", "name": "Victim", "password": "StrongPassword1!"},
+    )
+    assert reg.status_code == 201
+    client.post("/api/v1/auth/logout")
+
+    # 8 wrong attempts succeed with 401; 9th attempt is locked out with 429
+    for _ in range(8):
+        fail = client.post(
+            "/api/v1/auth/login",
+            json={"email": "victim_brute@example.com", "password": "WrongPassword9!"},
+        )
+        assert fail.status_code == 401
+
+    locked = client.post(
+        "/api/v1/auth/login",
+        json={"email": "victim_brute@example.com", "password": "StrongPassword1!"},
+    )
+    assert locked.status_code == 429
+    assert "Retry-After" in locked.headers
+
+    # Stricter auth endpoint bucket caps bursts even below global chat limit
+    burst_client = make_client(RATE_LIMIT_ENABLED="true", RATE_LIMIT_REQUESTS="12", RATE_LIMIT_WINDOW_SECONDS="60")
+    statuses = [
+        burst_client.post(
+            "/api/v1/auth/register",
+            json={"email": f"spam{i}@example.com", "name": f"Spam{i}", "password": "Password123!"},
+        ).status_code
+        for i in range(6)
+    ]
+    assert statuses[:5] == [201, 201, 201, 201, 201]
+    assert statuses[5] == 429
+
+
+def test_pre_oauth_takeover_invalidates_unverified_password_and_requires_verified_email(make_client):
+    from urllib.parse import parse_qs, urlparse
+
+    verified_flag = {"value": False}
+
+    def oauth_transport(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "tok"})
+        if str(request.url) == "https://openidconnect.googleapis.com/v1/userinfo":
+            return httpx.Response(
+                200,
+                json={
+                    "sub": "google-real-owner-777",
+                    "email": "hijack_target@example.com",
+                    "email_verified": verified_flag["value"],
+                    "name": "Real Owner",
+                },
+            )
+        return httpx.Response(404)
+
+    attacker_client = make_client(
+        GOOGLE_OAUTH_CLIENT_ID="gid",
+        GOOGLE_OAUTH_CLIENT_SECRET="gsec",
+    )
+    attacker_client.app.state.oauth_http_client = httpx.AsyncClient(transport=httpx.MockTransport(oauth_transport))
+
+    # 1. Attacker pre-registers victim email with attacker-chosen password
+    assert (
+        attacker_client.post(
+            "/api/v1/auth/register",
+            json={"email": "hijack_target@example.com", "name": "Attacker", "password": "AttackerPassword1!"},
+        ).status_code
+        == 201
+    )
+
+    from fastapi.testclient import TestClient
+
+    victim_client = TestClient(attacker_client.app)
+    login_redir = victim_client.get("/api/v1/auth/google/login", follow_redirects=False)
+    state_val = parse_qs(urlparse(login_redir.headers["location"]).query)["state"][0]
+
+    # 2. Unverified Google email must be rejected
+    assert (
+        victim_client.get(
+            f"/api/v1/auth/google/callback?code=c1&state={state_val}",
+            follow_redirects=False,
+        ).status_code
+        == 401
+    )
+
+    # 3. Verified Google sign-in claims ownership and invalidates attacker's unverified password
+    verified_flag["value"] = True
+    login_redir2 = victim_client.get("/api/v1/auth/google/login", follow_redirects=False)
+    state_val2 = parse_qs(urlparse(login_redir2.headers["location"]).query)["state"][0]
+    ok_cb = victim_client.get(
+        f"/api/v1/auth/google/callback?code=c2&state={state_val2}",
+        follow_redirects=False,
+    )
+    assert ok_cb.status_code == 302
+    assert ok_cb.headers["location"] == "/"
+
+    attacker_client.post("/api/v1/auth/logout")
+    attacker_retry = attacker_client.post(
+        "/api/v1/auth/login",
+        json={"email": "hijack_target@example.com", "password": "AttackerPassword1!"},
+    )
+    assert attacker_retry.status_code == 401
+
+
+def test_auth_security_hardening_headers_secret_and_injection_guards(make_client, monkeypatch):
+    import hashlib
+
+    from backend.app.core.config import get_settings
+
+    client = make_client(AUTH_SECRET="")
+    health = client.get("/health").json()
+    assert health["auth_secret_configured"] is False
+
+    s = get_settings()
+    deterministic_guess = hashlib.sha256(
+        f"qchat-auth:{s.APP_NAME}:{s.resolved_database_url}".encode("utf-8")
+    ).hexdigest()
+    assert s.resolved_auth_secret != deterministic_guess
+
+    me = client.get("/api/v1/auth/me")
+    assert me.headers.get("Cache-Control") == "no-store"
+
+    # Reject invalid email syntax
+    bad_email = client.post(
+        "/api/v1/auth/register",
+        json={"email": "not-an-email", "name": "Bad", "password": "Password123!"},
+    )
+    assert bad_email.status_code == 422
+
+    # Register & reject control-character / CRLF header injection in vault keys
+    assert (
+        client.post(
+            "/api/v1/auth/register",
+            json={"email": "sec@example.com", "name": "Sec", "password": "Password123!"},
+        ).status_code
+        == 201
+    )
+    bad_vault = client.put(
+        "/api/v1/auth/vault/keys",
+        json={"keys": {"groq": "gsk_good\r\nX-Injected: evil"}},
+    )
+    assert bad_vault.status_code == 422
+
+    # Local runner discovery blocked in Vercel serverless runtime
+    monkeypatch.setenv("VERCEL", "1")
+    local_probe = client.post("/api/v1/models/local/discover", json={})
+    assert local_probe.status_code == 400
